@@ -88,8 +88,8 @@ describe("artifact uploads", () => {
 	});
 
 	it("only rewrites tools whose text people read", () => {
-		for (const t of ["hoja_commentCreate", "hoja_taskCreate", "hoja_issueUpdate", "hoja_taskReviewRequest", "hoja_taskDecisionCreate"]) expect(writesUserText(t)).toBe(true);
-		for (const t of ["hoja_issues", "hoja_task", "hoja_uploadMedia", "hoja_taskDelete"]) expect(writesUserText(t)).toBe(false);
+		for (const t of ["hoja_commentCreate", "hoja_taskCreate", "hoja_taskUpdate", "hoja_taskReviewRequest", "hoja_taskDecisionCreate"]) expect(writesUserText(t)).toBe(true);
+		for (const t of ["hoja_tasks", "hoja_task", "hoja_uploadMedia", "hoja_taskDelete"]) expect(writesUserText(t)).toBe(false);
 	});
 
 	it("the proxy lists the tool and rewrites a comment before forwarding it", async () => {

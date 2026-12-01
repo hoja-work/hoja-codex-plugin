@@ -6,7 +6,7 @@
  * that hands the framed answer to exactly one holder, `delivered` and `ack` close the loop, all fenced. This module is
  * the plugin half, shared by every host (Claude Code, Codex, Antigravity):
  *
- *  - binding:  who is asking. The API proxy adds it to hoja_taskDecisionCreate/hoja_issueDecisionCreate from what the
+ *  - binding:  who is asking. The API proxy adds it to hoja_taskDecisionCreate from what the
  *              plugin knows about the session (hook payloads, recorded per harness pid; agy's MCP `_meta`), never
  *              from the model's arguments.
  *  - store:    the bound decisions of each session, in the plugin data dir, so the three processes that deliver
@@ -36,7 +36,7 @@ export const MAX_WAIT_MS = 25_000;
 export const STOP_HOLD_S = 120;
 /** hoja_decisionWait's ceiling; the hosts' MCP tool timeouts are set above it. */
 export const MAX_TOOL_WAIT_S = 600;
-export const DECISION_CREATE_TOOLS = new Set(["hoja_taskDecisionCreate", "hoja_issueDecisionCreate"]);
+export const DECISION_CREATE_TOOLS = new Set(["hoja_taskDecisionCreate"]);
 
 export const DECISION_WAIT_TOOL = {
 	name: "hoja_decisionWait",
@@ -204,7 +204,7 @@ export function collectBinding(input: BindingInput): Binding | undefined {
 export function decisionIdOf(text: string): string | undefined {
 	try {
 		const v = JSON.parse(text);
-		const id = v?.decision?.id ?? v?.issueDecisionCreate?.decision?.id ?? v?.taskDecisionCreate?.decision?.id ?? v?.id;
+		const id = v?.decision?.id ?? v?.taskDecisionCreate?.decision?.id ?? v?.id;
 		if (typeof id === "string" && id) return id;
 	} catch { /* prose */ }
 	return /"id"\s*:\s*"([0-9a-f-]{36})"/i.exec(text)?.[1] ?? /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(text)?.[1];

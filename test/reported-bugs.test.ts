@@ -82,7 +82,7 @@ describe("item 2: the gate lets read-only discovery through", () => {
 	it("keeps every mutating call gated", async () => {
 		expect(f.denied(await f.pre(OWN + "hoja_project", { action: "create", name: "X" }))).toBe(true);
 		expect(f.denied(await f.pre(OWN + "hoja_project", { action: "select", name: "X" }))).toBe(true);
-		for (const tool of ["hoja_issueCreate", "hoja_commentCreate", "hoja_taskUpdate", "hoja_extensionActionRun", "hoja_notificationMarkRead", "hoja_issueDecisionAnswer", "hoja_taskDecisionCancel", "hoja_teamMemberAdd"]) {
+		for (const tool of ["hoja_taskCreate", "hoja_commentCreate", "hoja_taskUpdate", "hoja_extensionActionRun", "hoja_notificationMarkRead", "hoja_taskDecisionAnswer", "hoja_taskDecisionCancel", "hoja_teamMemberAdd"]) {
 			expect(f.denied(await f.pre(API + tool, {})), tool).toBe(true);
 		}
 		for (const command of ["touch /tmp/x", "touch /tmp/x 2>&1", "rm -rf /tmp/x 2>&1", "npm test 2>&1", "cat .pi/config/hoja.json > /tmp/x"]) {

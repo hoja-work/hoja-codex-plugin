@@ -116,11 +116,11 @@ export async function runArtifactUpload(client: ArtifactClient, args: Json): Pro
 
 /** Tools whose text a person reads in Hoja: local media paths in them are uploaded and replaced. */
 export function writesUserText(tool: string): boolean {
-	return /^hoja_(?:issue|task)(?:Create|Update|ReviewRequest|DecisionCreate)$|^hoja_comment(?:Create|Update)$|^hoja_projectUpdateCreate$|^hoja_knowledgeDoc(?:Create|Update)$/.test(tool);
+	return /^hoja_task(?:Create|Update|ReviewRequest|DecisionCreate)$|^hoja_comment(?:Create|Update)$|^hoja_projectUpdateCreate$|^hoja_knowledgeDoc(?:Create|Update)$/.test(tool);
 }
 
 function issueOf(args: Json): string | undefined {
-	const v = args?.issueId ?? args?.input?.issueId ?? args?.id;
+	const v = args?.taskId ?? args?.issueId ?? args?.input?.issueId ?? args?.id;
 	return typeof v === "string" && /^[A-Za-z][A-Za-z0-9]*-\d+/.test(v) ? v : undefined;
 }
 

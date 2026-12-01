@@ -183,7 +183,7 @@ describe("trace builder", () => {
 	});
 	it("names tools the way people read them", () => {
 		expect(displayToolName(OWN + "TaskManage")).toBe("TaskManage");
-		expect(displayToolName("mcp__plugin_hoja_hoja-api__hoja_issue")).toBe("hoja/hoja_issue");
+		expect(displayToolName("mcp__plugin_hoja_hoja-api__hoja_task")).toBe("hoja/hoja_task");
 		expect(displayToolName("mcp__github__get_issue")).toBe("github/get_issue");
 		expect(displayToolName("Bash")).toBe("Bash");
 	});
@@ -399,8 +399,8 @@ describe("task-independent trace capture & correlation (HOJA-743)", () => {
 	it("extracts touched issues from Hoja write tools only, never read-only tools", () => {
 		expect(extractTouchedIssuesFromTool("mcp__hoja__hoja_commentCreate", { issueId: "HOJA-42", body: "done" }, '{"identifier":"HOJA-42"}')).toEqual(["HOJA-42"]);
 		expect(extractTouchedIssuesFromTool("mcp__hoja__hoja_commentCreate", { issueId: "uuid-1", body: "done" }, '{"commentCreate":{"comment":{"id":"c1","url":"https://h.example/e2e/issue/ENG-1#comment-c1"}}}')).toEqual(["ENG-1"]);
-		expect(extractTouchedIssuesFromTool("mcp__plugin_hoja_hoja-api__hoja_issueCreate", { title: "Bug" }, '{"issueCreate":{"success":true,"issue":{"identifier":"HOJA-88"}}}')).toEqual(["HOJA-88"]);
-		expect(extractTouchedIssuesFromTool("mcp__hoja__hoja_issue", { id: "HOJA-99" }, '{"identifier":"HOJA-99"}')).toEqual([]);
+		expect(extractTouchedIssuesFromTool("mcp__plugin_hoja_hoja-api__hoja_taskCreate", { title: "Bug" }, '{"taskCreate":{"success":true,"task":{"identifier":"HOJA-88"}}}')).toEqual(["HOJA-88"]);
+		expect(extractTouchedIssuesFromTool("mcp__hoja__hoja_task", { id: "HOJA-99" }, '{"identifier":"HOJA-99"}')).toEqual([]);
 		expect(extractTouchedIssuesFromTool("Bash", { command: "echo HOJA-99" }, "HOJA-99")).toEqual([]);
 	});
 
