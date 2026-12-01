@@ -17,15 +17,10 @@ const ISSUE_RE = /\b([A-Z][A-Z0-9]{1,9}-\d+(?:-[A-Za-z]-\d+)*)\b/g;
 
 /** Canonical Hoja MCP write operation suffixes that mutate or target a single issue. */
 const HOJA_WRITE_OPS = new Set([
-	"hoja_issueCreate", "hoja_taskCreate",
-	"hoja_issueUpdate", "hoja_taskUpdate",
-	"hoja_issueMove", "hoja_issueArchive", "hoja_issueDelete",
-	"hoja_issueSubscribe", "hoja_issueUnsubscribe",
+	"hoja_taskCreate", "hoja_taskUpdate", "hoja_taskArchive", "hoja_taskDelete",
 	"hoja_commentCreate", "hoja_commentUpdate", "hoja_commentDelete",
-	"hoja_issueDecisionCreate", "hoja_taskDecisionCreate",
-	"hoja_issueDecisionAnswer", "hoja_taskDecisionAnswer",
-	"hoja_issueDecisionCancel", "hoja_taskDecisionCancel",
-	"hoja_issueReviewRequest", "hoja_taskReviewRequest",
+	"hoja_taskDecisionCreate", "hoja_taskDecisionAnswer", "hoja_taskDecisionCancel",
+	"hoja_taskReviewRequest",
 	"hoja_attachmentCreate", "hoja_githubLinkAdd",
 ]);
 
@@ -95,7 +90,7 @@ function collectIdentifiers(value: unknown, out: Set<string>, depth = 0): void {
 	if (typeof value === "object") {
 		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
 			if (
-				k === "identifier" || k === "issueId" || k === "id" || k === "url" ||
+				k === "identifier" || k === "issueId" || k === "taskId" || k === "id" || k === "url" ||
 				k === "issue" || k === "task" || k === "comment" || k === "decision" ||
 				/^(?:issue|task|comment|decision|attachment|githubLink)[A-Z]/.test(k)
 			) {
@@ -113,7 +108,7 @@ export function extractTouchedIssuesFromTool(rawTool: string, params: unknown, o
 	// Only check explicit issue identifier fields in params (never free-form description/body text).
 	if (op !== "Bash" && params && typeof params === "object") {
 		const p = params as Record<string, unknown>;
-		for (const key of ["issueId", "id", "identifier"]) {
+		for (const key of ["taskId", "issueId", "id", "identifier"]) {
 			if (typeof p[key] === "string") collectIdentifiers(p[key], found);
 		}
 	} else if (op === "Bash" && typeof (params as any)?.command === "string") {

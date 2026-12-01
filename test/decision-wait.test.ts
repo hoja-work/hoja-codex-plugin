@@ -88,7 +88,7 @@ describe("session context and binding", () => {
 		const out = hideBinding(tool);
 		expect(Object.keys(out.inputSchema.properties)).toEqual(["issueId"]);
 		expect(Object.keys(out.inputSchema.$defs)).toEqual(["DecisionOptionInput"]);
-		expect(hideBinding({ name: "hoja_issues" })).toEqual({ name: "hoja_issues" });
+		expect(hideBinding({ name: "hoja_tasks" })).toEqual({ name: "hoja_tasks" });
 	});
 
 	it("reads the nonce's ASCII core from a transcript tail", () => {
@@ -170,7 +170,7 @@ describe("proxy: binding injection and hoja_decisionWait", () => {
 			if (body.method === "tools/call" && n++ === 0) { calls.push(body); return { status: 200, headers: { get: () => "application/json" }, text: async () => JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { isError: true, content: [{ type: "text", text: "binding.runnerId: not a machine you enrolled" }] } }) }; }
 			return base(url, init);
 		};
-		await createProxy({ HOJA_API_URL: "https://x.hoja.work/graphql", HOJA_TOKEN: "tok" }, fetchImpl, undefined, dir, undefined, { ppid: 4322, run: () => undefined, home }).handle("tools/call", { name: "hoja_issueDecisionCreate", arguments: { issueId: "HOJA-1", question: "Q?" } });
+		await createProxy({ HOJA_API_URL: "https://x.hoja.work/graphql", HOJA_TOKEN: "tok" }, fetchImpl, undefined, dir, undefined, { ppid: 4322, run: () => undefined, home }).handle("tools/call", { name: "hoja_taskDecisionCreate", arguments: { taskId: "HOJA-1", question: "Q?" } });
 		const creates = calls.filter(c => c.method === "tools/call").map(c => c.params.arguments.binding);
 		expect(creates[0].runnerId).toBe("foreign");
 		expect(creates[1].runnerId).toBeUndefined();

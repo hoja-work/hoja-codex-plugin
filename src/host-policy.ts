@@ -23,7 +23,7 @@ export const policyName = (name: string) => bare(name).replace(/_/g, "").toLower
 
 /**
  * Hosted Hoja API + plugin tools whose every argument shape only reads. The mutating member of each family is
- * deliberately absent (`hoja_issueCreate`, `hoja_taskUpdate`, `hoja_commentCreate`, `hoja_extensionActionRun`,
+ * deliberately absent (`hoja_taskCreate`, `hoja_taskUpdate`, `hoja_commentCreate`, `hoja_extensionActionRun`,
  * `hoja_notificationMarkRead`, `hoja_taskDecisionAnswer`, …), and the tests assert those stay gated.
  */
 export const READ_ONLY_HOST_TOOLS: readonly string[] = [
@@ -31,15 +31,14 @@ export const READ_ONLY_HOST_TOOLS: readonly string[] = [
 	"hoja_list", "hoja_get", "hoja_setup",
 	// identity, workspace, teams
 	"hoja_viewer", "hoja_workspace", "hoja_organizationMembers", "hoja_teams", "hoja_team",
-	// issues and tasks
-	"hoja_issues", "hoja_issue", "hoja_searchIssues", "hoja_myIssueActivity",
+	// tasks (ADR-007 removed the hoja_issue* spellings)
 	"hoja_tasks", "hoja_task", "hoja_searchTasks", "hoja_myTaskActivity",
-	// projects, initiatives, cycles, workflow states, labels
-	"hoja_projects", "hoja_projectUpdates", "hoja_initiatives", "hoja_initiative",
+	// projects, goals (ADR-007 renamed initiatives), cycles, workflow states, labels
+	"hoja_projects", "hoja_projectUpdates", "hoja_goals", "hoja_goal",
 	"hoja_cycles", "hoja_cycle", "hoja_teamCycleCadence", "hoja_workflowStates",
-	"hoja_issueLabels", "hoja_taskLabels",
+	"hoja_taskLabels",
 	// decisions (read) and inbox
-	"hoja_issueDecisions", "hoja_issueDecision", "hoja_taskDecisions", "hoja_taskDecision",
+	"hoja_taskDecisions", "hoja_taskDecision",
 	// waiting for a decision's answer only reads (decision-wait.ts)
 	"hoja_decisionWait",
 	"hoja_inboxNotifications", "hoja_inboxUnreadCount",
