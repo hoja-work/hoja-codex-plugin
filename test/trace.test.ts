@@ -291,7 +291,7 @@ function fakeHoja(options: { failUpload?: number; tracesEndpoint?: boolean } = {
 			return { status: 200, text: async () => JSON.stringify({ url: "/api/uploads/abc123.json", title: "t", contentType: "application/json" }) };
 		}
 		const body = JSON.parse(init.body);
-		return { status: 200, text: async () => JSON.stringify({ data: { attachmentCreate: { success: body.variables.input.issueId !== "NOPE-1", attachment: { id: "att-1", url: body.variables.input.url } } } }) };
+		return { status: 200, text: async () => JSON.stringify({ data: { attachmentCreate: { success: !!body.variables.input.taskId && body.variables.input.taskId !== "NOPE-1", attachment: { id: "att-1", url: body.variables.input.url } } } }) };
 	};
 	return { calls, fetchImpl };
 }
@@ -308,7 +308,8 @@ describe("upload", () => {
 		expect(JSON.parse(await file.text()).schema).toBe(TRACE_SCHEMA);
 		const attach = JSON.parse(hoja.calls[2].init.body);
 		expect(hoja.calls[2].url).toBe("https://h.example/graphql");
-		expect(attach.variables.input).toMatchObject({ issueId: "HOJA-1", url: "/api/uploads/abc123.json", subtitle: traceSubtitle(trace) });
+		expect(attach.variables.input).not.toHaveProperty("issueId");
+		expect(attach.variables.input).toMatchObject({ taskId: "HOJA-1", url: "/api/uploads/abc123.json", subtitle: traceSubtitle(trace) });
 		expect(attach.variables.input.title).toMatch(/\.trace\.json$/);
 		expect(result.attachmentId).toBe("att-1");
 	});
