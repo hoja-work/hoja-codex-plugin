@@ -1,7 +1,7 @@
 /**
  * Trace → Hoja issue attachment, through the two calls the Hoja web app itself uses for a file:
  *   1. `POST <origin>/api/uploads` (multipart `file`, Bearer token) stores the JSON and answers its `url`;
- *   2. `attachmentCreate(input: {issueId, url, title, subtitle})` attaches it to the issue.
+ *   2. `attachmentCreate(input: {taskId, url, title, subtitle})` attaches it to the issue.
  * The Hoja web app recognises the attachment as a trace (application/json + a `.trace.json` name) and opens it in its
  * trace viewer. A per-session ledger records what was uploaded where, so a completion is never uploaded twice.
  */
@@ -110,7 +110,7 @@ export async function uploadTrace(trace: HojaTrace, issue: string, target: Uploa
 	const subtitle = traceSubtitle(trace);
 	const attached = await fetchImpl(target.graphqlUrl, {
 		method: "POST", headers: { ...auth, "content-type": "application/json" }, signal: signal(),
-		body: JSON.stringify({ query: ATTACH, variables: { input: { issueId: issue, url, title: name, subtitle } } }),
+		body: JSON.stringify({ query: ATTACH, variables: { input: { taskId: issue, url, title: name, subtitle } } }),
 	});
 	const answer = await attached.text();
 	let parsed: any;

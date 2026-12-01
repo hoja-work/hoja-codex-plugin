@@ -641,6 +641,8 @@ function goMapOrdered(batch) {
   }) };
 }
 var OPERATION_FIELDS = Object.fromEntries(Object.entries(ALLOWED).map(([op, fields]) => [op, ["key", "op", ...fields]]));
+var TASK_AUDIT_SCHEMA_VERSION = 1;
+var TASK_AUDIT_FLUSH_EVENTS = 50;
 var fail2 = (code, message, retryable = false) => ({ code, message, retryable });
 function splitEvidence(evidence) {
   const parts2 = evidence.split(/[;,]\s*(?=tool:[^\s;,]*|[^\s;,]*(?:\/|\.[A-Za-z0-9]{1,8}(?:#|$)))/g).map((part) => part.trim()).filter(Boolean);
@@ -868,6 +870,14 @@ var TaskManager = class {
   state = { nextId: 1, tasks: [], keys: {} };
   revision = 0;
   stats = { mutations: 0, reads: 0, failures: 0, lastRevision: 0 };
+  /** Tool observations not yet written to the journal. */
+  pendingAudit = [];
+  /**
+   * Tool observations that exist only inline in the restored snapshot (written
+   * by a build that kept them there). They move to an audit entry right before
+   * this build writes its first snapshot, which no longer carries them.
+   */
+  inlineAudit = [];
   snapshot() {
     return clone(this.state);
   }
@@ -879,10 +889,19 @@ var TaskManager = class {
     const task = this.state.tasks.find((candidate) => candidate.status === "in_progress" && candidate.active);
     if (!task) return false;
     const at = event.at ?? (/* @__PURE__ */ new Date()).toISOString();
-    (task.audit_events ??= []).push({ action: "tool", at, ...event });
+    const seq = (task.audit_events ??= []).push({ action: "tool", at, ...event }) - 1;
     task.updatedAt = at;
-    this.commit();
+    this.pendingAudit.push({ ...event, at, taskId: task.id, seq });
+    if (this.pendingAudit.length >= TASK_AUDIT_FLUSH_EVENTS) this.flushAudit();
     return true;
+  }
+  /** Writes buffered tool observations as one `pi-swarm-task-audit` entry. Returns how many were written. */
+  flushAudit() {
+    if (!this.pendingAudit.length) return 0;
+    const events = this.pendingAudit;
+    this.pendingAudit = [];
+    this.persist?.({ type: "pi-swarm-task-audit", data: { schemaVersion: TASK_AUDIT_SCHEMA_VERSION, events } });
+    return events.length;
   }
   restore(state) {
     const restored = clone(state);
@@ -937,18 +956,90 @@ var TaskManager = class {
     this.state = { nextId: 1, tasks: [], keys: {} };
     this.revision = 0;
     this.stats = { mutations: 0, reads: 0, failures: 0, lastRevision: 0 };
+    this.pendingAudit = [];
+    this.inlineAudit = [];
     const replayed = replayLatest(entries, "pi-swarm-task-state", (value) => value);
     if (replayed) {
       this.restore(replayed.state);
       this.revision = replayed.revision;
       this.stats.lastRevision = this.revision;
     }
+    this.mergeAuditJournal(entries);
+  }
+  /**
+   * Rebuilds each task's tool observations from the selected snapshot (builds
+   * that predate `pi-swarm-task-audit` kept them inline) plus every audit
+   * entry on the branch. Either source alone is valid, and an observation
+   * present in both is kept once.
+   */
+  mergeAuditJournal(entries) {
+    const auditKey = (event) => [event.at, event.tool ?? "", event.toolCallId ?? "", event.outcome ?? "", event.summary ?? ""].join("\0");
+    const journaled = /* @__PURE__ */ new Map();
+    for (const entry of entries) {
+      if (!isObj2(entry)) continue;
+      if (entry.type !== "pi-swarm-task-audit" && !(entry.type === "custom" && entry.customType === "pi-swarm-task-audit")) continue;
+      const data = entry.data;
+      if (!isObj2(data) || !Array.isArray(data.events)) continue;
+      if (typeof data.schemaVersion === "number" && data.schemaVersion > TASK_AUDIT_SCHEMA_VERSION) continue;
+      for (const record2 of data.events) {
+        if (!isObj2(record2) || typeof record2.taskId !== "string" || typeof record2.at !== "string") continue;
+        const { taskId, seq, ...rest } = record2;
+        const event = { ...rest, action: "tool" };
+        const bucket = journaled.get(taskId) ?? { keys: /* @__PURE__ */ new Set(), events: [] };
+        journaled.set(taskId, bucket);
+        const key = auditKey(event);
+        if (bucket.keys.has(key)) continue;
+        bucket.keys.add(key);
+        bucket.events.push({ event, seq: typeof seq === "number" && Number.isInteger(seq) && seq >= 0 ? seq : Number.MAX_SAFE_INTEGER });
+      }
+    }
+    const time = (value) => {
+      const parsed = Date.parse(value);
+      return Number.isNaN(parsed) ? 0 : parsed;
+    };
+    for (const task of this.state.tasks) {
+      const bucket = journaled.get(task.id);
+      const inlineKeys = /* @__PURE__ */ new Set();
+      for (const [seq, event] of (task.audit_events ?? []).entries()) {
+        if (event.action !== "tool") continue;
+        const key = auditKey(event);
+        inlineKeys.add(key);
+        if (!bucket?.keys.has(key)) {
+          const { action: _action, ...rest } = event;
+          this.inlineAudit.push({ ...rest, taskId: task.id, seq });
+        }
+      }
+      const added = (bucket?.events ?? []).filter((item) => !inlineKeys.has(auditKey(item.event)));
+      if (!added.length) continue;
+      const merged = [...task.audit_events ?? []];
+      for (const item of added.map((value, index) => ({ ...value, index })).sort((a, b) => a.seq - b.seq || a.index - b.index))
+        merged.splice(Math.min(item.seq, merged.length), 0, item.event);
+      task.audit_events = merged;
+      const last = added.reduce((latest, item) => time(item.event.at) > time(latest) ? item.event.at : latest, task.updatedAt);
+      if (time(last) > time(task.updatedAt)) task.updatedAt = last;
+    }
   }
   commit() {
     this.revision++;
     this.stats.mutations++;
     this.stats.lastRevision = this.revision;
-    this.persist?.({ type: "pi-swarm-task-state", data: snapshot(this.snapshot(), this.revision) });
+    this.persistState();
+  }
+  /**
+   * Appends the authoritative snapshot, synchronously, for every successful
+   * mutation: a create/update is in the journal before its result is returned.
+   * It is the complete task list (so any build restores from this entry alone)
+   * minus tool observations, which made every snapshot larger than the
+   * previous one and now live in audit entries written just before it.
+   */
+  persistState() {
+    if (this.inlineAudit.length) {
+      this.pendingAudit = [...this.inlineAudit, ...this.pendingAudit];
+      this.inlineAudit = [];
+    }
+    this.flushAudit();
+    const durable = { nextId: this.state.nextId, keys: this.state.keys, tasks: this.state.tasks.map((task) => task.audit_events?.some((event) => event.action === "tool") ? { ...task, audit_events: task.audit_events.filter((event) => event.action !== "tool") } : task) };
+    this.persist?.({ type: "pi-swarm-task-state", data: snapshot(durable, this.revision) });
   }
   find(id) {
     return this.state.tasks.find((t) => t.id === id);
@@ -1257,7 +1348,8 @@ var TaskManager = class {
         continue;
       }
       const operationBefore = this.snapshot(), localBefore = { ...local };
-      const existingId = op.op === "create" ? this.state.keys[op.key] : void 0;
+      const ledgerId = op.op === "create" ? this.state.keys[op.key] : void 0;
+      const existingId = ledgerId === void 0 ? void 0 : this.isCreateKey(ledgerId, op.key) ? ledgerId : this.legacyCreateOf(op);
       let result;
       try {
         result = existingId ? this.replayedCreate(op, existingId) : this.run(op, local);
@@ -1268,8 +1360,8 @@ var TaskManager = class {
       if (result.status === "succeeded" && !existingId && (op.op === "create" || op.op === "update" && op.status !== "deleted")) {
         const produced = result.data;
         if (produced?.task?.id) {
-          this.state.keys[op.key] = produced.task.id;
           local[op.key] = produced.task.id;
+          if (op.op === "create" || !this.state.tasks.some((task) => task.createKey === op.key && task.id !== produced.task.id)) this.state.keys[op.key] = produced.task.id;
         }
       }
       if (result.status === "failed") {
@@ -1306,6 +1398,16 @@ var TaskManager = class {
     } });
     return batch;
   }
+  /** Tasks persisted before `createKey` cannot tell, and keep the conservative answer. */
+  isCreateKey(id, key) {
+    const task = this.find(id);
+    return !task || task.createKey === void 0 || task.createKey === key;
+  }
+  /** A task persisted before `createKey` that this exact create request made, if an alias now hides it. */
+  legacyCreateOf(op) {
+    const fingerprint = this.createFingerprint(op);
+    return this.state.tasks.find((task) => task.createKey === void 0 && (task.createFingerprint !== void 0 ? task.createFingerprint === fingerprint : task.subject === op.subject?.trim() && JSON.stringify(sortKeysDeep(task.questions ?? [])) === JSON.stringify(sortKeysDeep(op.questions ?? []))))?.id;
+  }
   /** Identifies a create request; the same key with a different request is a conflict, not a retry. */
   createFingerprint(op) {
     return createHash("sha256").update(JSON.stringify(sortKeysDeep({ ...op, subject: op.subject?.trim() }))).digest("hex");
@@ -1339,7 +1441,7 @@ var TaskManager = class {
       for (const d of blocks) if (!this.find(d)) return { key: op.key, op: op.op, status: "failed", error: fail2("not_found", `task ${d} not found`) };
       const owner = op.owner_id ?? "";
       const sequence = this.state.tasks.filter((t) => (t.owner_id ?? "") === owner).reduce((max, t) => Math.max(max, t.sequence ?? 0), 0) + 1;
-      const now = goNow(), task2 = { id: String(this.state.nextId++), subject: op.subject.trim(), description: op.description, activeForm: op.activeForm, category: op.category ?? this.inferCategory(`${op.subject} ${op.description ?? ""}`), priority: op.priority ?? "medium", metadata: op.metadata && clone(op.metadata), parentTaskId: parentId, owner_id: op.owner_id, questions: op.questions ? clone(op.questions) : void 0, answers: void 0, status: op.status === "in_progress" || op.status === "completed" ? op.status : "pending", active: op.status === "in_progress" || op.active === true, dependsOn: [...new Set(deps2)], notes: op.addNote ? [op.addNote] : [], typed_notes: op.addNote && op.noteType ? [{ text: op.addNote, type: op.noteType, at: now }] : void 0, audit_events: [{ action: "created", at: now }], createdAt: now, updatedAt: now, sequence, createFingerprint: this.createFingerprint(op) };
+      const now = goNow(), task2 = { id: String(this.state.nextId++), subject: op.subject.trim(), description: op.description, activeForm: op.activeForm, category: op.category ?? this.inferCategory(`${op.subject} ${op.description ?? ""}`), priority: op.priority ?? "medium", metadata: op.metadata && clone(op.metadata), parentTaskId: parentId, owner_id: op.owner_id, questions: op.questions ? clone(op.questions) : void 0, answers: void 0, status: op.status === "in_progress" || op.status === "completed" ? op.status : "pending", active: op.status === "in_progress" || op.active === true, dependsOn: [...new Set(deps2)], notes: op.addNote ? [op.addNote] : [], typed_notes: op.addNote && op.noteType ? [{ text: op.addNote, type: op.noteType, at: now }] : void 0, audit_events: [{ action: "created", at: now }], createdAt: now, updatedAt: now, sequence, createFingerprint: this.createFingerprint(op), createKey: op.key };
       this.state.tasks.push(task2);
       if (task2.status === "in_progress") {
         for (const other of this.state.tasks) if (other.id !== task2.id) other.active = false;
@@ -1545,10 +1647,10 @@ function resolveToolEvidence(reference, sessionManager, aliases = {}) {
     if (targets2.length !== 1) return false;
     name = targets2[0];
   }
-  const count = names.filter((value) => value === name).length;
-  if (!match[2]) return count > 0;
+  const count2 = names.filter((value) => value === name).length;
+  if (!match[2]) return count2 > 0;
   const index = Number(match[2]);
-  return index >= 1 && index <= count;
+  return index >= 1 && index <= count2;
 }
 function registerTaskManage(pi, presentation = taskManageRenderers, options = {}) {
   options = { ...options };
@@ -1573,12 +1675,19 @@ function registerTaskManage(pi, presentation = taskManageRenderers, options = {}
   };
   pi.on("session_start", bindSession);
   pi.on("session_switch", bindSession);
+  const flushAudit = () => {
+    try {
+      manager.flushAudit();
+    } catch {
+    }
+  };
+  for (const event of ["agent_end", "session_before_compact", "session_shutdown"]) pi.on(event, flushAudit);
   options.sessionEvidenceHints ??= () => {
     const counts = /* @__PURE__ */ new Map();
     for (const name of sessionResultNames(sessionManager)) {
       if (/^[A-Za-z0-9_-]{1,64}$/.test(name)) counts.set(name, (counts.get(name) ?? 0) + 1);
     }
-    return counts.size ? `; available: ${[...counts].slice(0, 8).map(([name, count]) => `tool:${name}#${count}`).join(", ")}` : "; no tool results on the current branch";
+    return counts.size ? `; available: ${[...counts].slice(0, 8).map(([name, count2]) => `tool:${name}#${count2}`).join(", ")}` : "; no tool results on the current branch";
   };
   options.canonicalizeToolEvidence ??= (reference) => {
     const match = /^tool:([A-Za-z0-9_-]+)(#\d+)?$/i.exec(reference.trim());
@@ -1677,25 +1786,33 @@ function exempt(name, args) {
   const n = normalize(name);
   return TASK_TOOLS.has(n) || PLAN_TOOLS.has(n) || READ_TOOLS.has(n) || INTERACTION_TOOLS.has(n) || SKILL_TOOLS.has(n) || RESEARCH_TOOLS.has(n) || n === "bash" && readOnlyBash(text(args?.command));
 }
+var HOOK_CHECKPOINT_EVENTS = 250;
+var HOOKS_ENTRY = "pi-swarm-task-hooks";
+var count = (value) => typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 0;
+function freshState() {
+  return { turns: 0, toolCalls: 0, lastNudgeTurn: 0, maintenanceAt: 0, maintenanceAtByTask: {}, maintenanceMessageCount: 0, hadError: false, skillCalls: 0, lastSkillReview: 0, audit: [], completedCalls: [], nudgeBudget: 1 };
+}
 function stateFrom(entries) {
-  const found = [...entries].reverse().find((e) => e?.type === "pi-swarm-task-hooks");
+  const found = [...entries].reverse().find((e) => e?.type === HOOKS_ENTRY || e?.type === "custom" && e?.customType === HOOKS_ENTRY);
   const d = found?.data;
-  return d ? {
-    turns: d.turns ?? 0,
-    toolCalls: d.toolCalls ?? 0,
-    lastNudgeTurn: d.lastNudgeTurn ?? 0,
-    maintenanceAt: d.maintenanceAt ?? 0,
-    maintenanceAtByTask: d.maintenanceAtByTask && typeof d.maintenanceAtByTask === "object" ? { ...d.maintenanceAtByTask } : {},
-    maintenanceMessageCount: d.maintenanceMessageCount ?? 0,
-    maintenanceMessageTaskId: typeof d.maintenanceMessageTaskId === "string" ? d.maintenanceMessageTaskId : void 0,
-    hadError: !!d.hadError,
-    skillCalls: d.skillCalls ?? 0,
-    lastSkillReview: d.lastSkillReview ?? 0,
-    audit: Array.isArray(d.audit) ? d.audit.slice(-200) : [],
+  const state = freshState();
+  if (!d || typeof d !== "object") return state;
+  const byTask = {};
+  if (d.maintenanceAtByTask && typeof d.maintenanceAtByTask === "object" && !Array.isArray(d.maintenanceAtByTask)) {
+    for (const [id, at] of Object.entries(d.maintenanceAtByTask)) if (typeof at === "number" && Number.isFinite(at)) byTask[id] = at;
+  }
+  return {
+    ...state,
+    turns: count(d.turns),
+    toolCalls: count(d.toolCalls),
+    lastNudgeTurn: count(d.lastNudgeTurn),
+    maintenanceAt: count(d.maintenanceAt),
+    maintenanceAtByTask: byTask,
+    skillCalls: count(d.skillCalls),
+    lastSkillReview: count(d.lastSkillReview),
     focusTaskId: typeof d.focusTaskId === "string" ? d.focusTaskId : void 0,
-    completedCalls: Array.isArray(d.completedCalls) ? d.completedCalls.slice(-500) : [],
-    nudgeBudget: typeof d.nudgeBudget === "number" ? Math.max(0, d.nudgeBudget) : 1
-  } : { turns: 0, toolCalls: 0, lastNudgeTurn: 0, maintenanceAt: 0, maintenanceAtByTask: {}, maintenanceMessageCount: 0, hadError: false, skillCalls: 0, lastSkillReview: 0, audit: [], completedCalls: [], nudgeBudget: 1 };
+    nudgeBudget: typeof d.nudgeBudget === "number" && Number.isFinite(d.nudgeBudget) ? Math.max(0, d.nudgeBudget) : 1
+  };
 }
 function summary(name, args) {
   if (!args || typeof args !== "object") return name;
@@ -1738,8 +1855,44 @@ var TaskHooksCoordinator = class {
   sessionOwner;
   pendingMessages = [];
   anonymousTerminals = [];
+  saved = "";
+  unsaved = 0;
+  /** The durable part of the state: cadence counters, bounded by the number of open tasks. */
+  durable() {
+    const s = this.state;
+    const open = new Set(this.manager.snapshot().tasks.filter((t) => t.status === "pending" || t.status === "in_progress").map((t) => t.id));
+    const maintenanceAtByTask = Object.fromEntries(Object.entries(s.maintenanceAtByTask).filter(([id]) => open.has(id)));
+    return {
+      v: 2,
+      turns: s.turns,
+      toolCalls: s.toolCalls,
+      lastNudgeTurn: s.lastNudgeTurn,
+      maintenanceAt: s.maintenanceAt,
+      maintenanceAtByTask,
+      skillCalls: s.skillCalls,
+      lastSkillReview: s.lastSkillReview,
+      ...s.focusTaskId ? { focusTaskId: s.focusTaskId } : {},
+      nudgeBudget: s.nudgeBudget
+    };
+  }
+  /** Appends the compact snapshot unless it equals the last one this session holds. */
   persist() {
-    this.pi.appendEntry("pi-swarm-task-hooks", this.state);
+    this.unsaved = 0;
+    const data = this.durable(), serialized = JSON.stringify(data);
+    if (serialized === this.saved) return;
+    this.pi.appendEntry(HOOKS_ENTRY, data);
+    this.saved = serialized;
+  }
+  /** Counter-only progress: saved at the next checkpoint, or after a bounded number of events. */
+  touch() {
+    if (++this.unsaved >= HOOK_CHECKPOINT_EVENTS) this.persist();
+  }
+  /** Best-effort checkpoint: a `pi` captured before session replacement throws on use. */
+  checkpoint() {
+    try {
+      this.persist();
+    } catch {
+    }
   }
   auditSnapshot() {
     return this.state.audit.map((x) => ({ ...x }));
@@ -1798,6 +1951,8 @@ var TaskHooksCoordinator = class {
   dispatch(event, ctx = {}) {
     if (event.type === "session_start") {
       this.state = stateFrom(ctx.sessionManager?.getBranch?.() ?? ctx.sessionManager?.getEntries?.() ?? []);
+      this.saved = JSON.stringify(this.durable());
+      this.unsaved = 0;
       if (ctx.sessionManager && typeof ctx.sessionManager === "object") {
         this.sessionOwner = ctx.sessionManager;
         const existing = sharedBySession.get(this.sessionOwner);
@@ -1810,8 +1965,8 @@ var TaskHooksCoordinator = class {
       this.prompt = "";
       return;
     }
-    if (event.type === "shutdown" || event.type === "session_shutdown") {
-      this.persist();
+    if (event.type === "shutdown" || event.type === "session_shutdown" || event.type === "agent_end" || event.type === "session_before_compact") {
+      this.checkpoint();
       return;
     }
     if (event.type === "input" || event.type === "before_agent_start") {
@@ -1826,7 +1981,6 @@ var TaskHooksCoordinator = class {
         }
         if (taskId && this.state.maintenanceMessageCount % 5 === 0) {
           this.state.maintenanceMessageCount++;
-          this.persist();
           this.pendingMessages.push({
             message: focus ? `Task maintenance: you have an active task "${focus.subject}". Mark it completed when done and add tasks if scope expands.` : `Task maintenance: you have pending tasks but none is active. Use TaskManage to update an available task to status "in_progress" and active=true.`,
             hookName: "task-maintenance-reminder-hook"
@@ -1844,7 +1998,7 @@ var TaskHooksCoordinator = class {
     }
     if (event.type === "turn_start") {
       this.state.turns++;
-      this.persist();
+      this.touch();
       return;
     }
     if (event.type === "tool_call") {
@@ -1925,7 +2079,7 @@ var TaskHooksCoordinator = class {
         at
       });
     }
-    this.persist();
+    this.touch();
     if (resolvedError) return this.message("An error was resolved; preserve any reusable learning in an existing skill.", "task-guidance-hook");
     if (n === "taskmanage" && this.resultSucceeded(e)) return this.guidance(this.taskOps(e), e);
     if ((n === "taskcreate" || n === "taskupdate" || n === "todowrite") && !isFailure) {
@@ -1973,7 +2127,7 @@ var TaskHooksCoordinator = class {
       if (this.state.focusTaskId) this.state.maintenanceAtByTask[this.state.focusTaskId] = this.state.maintenanceAt;
       this.state.focusTaskId = focusId;
       this.state.maintenanceAt = focusId ? this.state.maintenanceAtByTask[focusId] ?? this.state.toolCalls : this.state.toolCalls;
-      this.persist();
+      this.touch();
     }
     if (this.tasks().length === 0 && this.state.toolCalls >= this.config.nudgeToolThreshold && this.state.turns > 1 && this.state.turns - this.state.lastNudgeTurn >= this.config.nudgeInterval && this.state.turns - this.shared.lastNudgeTurn >= this.config.nudgeInterval && this.shared.budget > 0 && !/^(continue|keep going|go ahead|proceed|resume|run |just run |show |cat |ls |check |build |test )/i.test(this.prompt.trim())) {
       this.state.lastNudgeTurn = this.state.turns;
@@ -2000,7 +2154,7 @@ var TaskHooksCoordinator = class {
 };
 function registerTaskHooks(pi, manager, config) {
   const coordinator = new TaskHooksCoordinator(manager, pi, config);
-  for (const event of ["session_start", "shutdown", "session_shutdown", "input", "before_agent_start", "turn_start", "tool_call", "tool_execution_update", "tool_result", "tool_execution_end", "turn_end"])
+  for (const event of ["session_start", "shutdown", "session_shutdown", "agent_end", "session_before_compact", "input", "before_agent_start", "turn_start", "tool_call", "tool_execution_update", "tool_result", "tool_execution_end", "turn_end"])
     registerHook(pi, "taskmanage", event, (e, ctx) => coordinator.on({ ...e, type: event }, ctx));
   return coordinator;
 }
@@ -2224,7 +2378,7 @@ var HojaClient = class {
     return (d.tasks?.nodes ?? []).map((n) => ({ id: n.id, identifier: n.identifier, description: n.description ?? "" }));
   }
   async comment(issueId, body) {
-    const d = await this.gql(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { issueId, body: body.slice(0, 2e4) } });
+    const d = await this.gql(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { taskId: issueId, body: body.slice(0, 2e4) } });
     if (!d.commentCreate?.success) throw new Error("Hoja commentCreate did not succeed");
   }
   async updateIssue(issueId, input2) {
@@ -2432,8 +2586,8 @@ function evidenceText(evidence) {
   return refs.map((ref) => ref.includes("`") ? ref : `\`${ref}\``).join(", ");
 }
 function completionComment(facts) {
-  const count = facts.questions.length;
-  const lines = [count ? `**Done.** ${count === 1 ? "The acceptance criterion is" : `All ${count} acceptance criteria are`} answered below.` : "**Done.**"];
+  const count2 = facts.questions.length;
+  const lines = [count2 ? `**Done.** ${count2 === 1 ? "The acceptance criterion is" : `All ${count2} acceptance criteria are`} answered below.` : "**Done.**"];
   facts.questions.forEach((question, index) => {
     const bullet = `${index + 1}. `;
     const indent = " ".repeat(bullet.length);
@@ -5067,8 +5221,8 @@ var TaskMaintenanceReminderHook = class {
       return CONTINUE;
     }
     this.setTaskID(inProgress[0].id);
-    const count = ++this.count;
-    if (this.shouldRemind()) return this.wrap(this.expandedWorkReminderMessage(count, inProgress[0], pending), budget, session);
+    const count2 = ++this.count;
+    if (this.shouldRemind()) return this.wrap(this.expandedWorkReminderMessage(count2, inProgress[0], pending), budget, session);
     return CONTINUE;
   }
   inProgressReminderMessage(inProgress, pending) {
@@ -6727,7 +6881,7 @@ async function uploadFile(client, rawPath, opts = {}) {
   const done = await json(await client.hojaFetch(begin.completeUrl ?? `${client.origin}/api/uploads/${begin.id}/complete`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(opts.issue ? { issueId: opts.issue, title } : {})
+    body: JSON.stringify(opts.issue ? { taskId: opts.issue, title } : {})
   }), `complete ${filename}`);
   const absoluteUrl = done.absoluteUrl ?? `${client.origin}${done.url}`;
   const contentType = String(done.contentType ?? begin.contentType ?? "");
@@ -6741,7 +6895,7 @@ var ARTIFACT_UPLOAD_TOOL = {
     type: "object",
     properties: {
       paths: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50, description: "Local file paths to upload." },
-      issueId: { type: "string", description: "Task identifier (e.g. HOJA-123) to attach each file to." },
+      taskId: { type: "string", description: "Task identifier (e.g. HOJA-123) to attach each file to." },
       titles: { type: "array", items: { type: "string" }, description: "Optional titles, same order as paths." },
       ttlDays: { type: "integer", minimum: 1, maximum: 365, description: "Delete the files after this many days." }
     },
@@ -6755,7 +6909,7 @@ async function runArtifactUpload(client, args) {
   const errors = [];
   for (const [i, p] of paths.entries()) {
     try {
-      const up = await uploadFile(client, p, { issue: args.issueId, title: args.titles?.[i], ttlDays: args.ttlDays });
+      const up = await uploadFile(client, p, { issue: args.taskId ?? args.issueId, title: args.titles?.[i], ttlDays: args.ttlDays });
       results.push({ path: p, url: up.url, absoluteUrl: up.absoluteUrl, contentType: up.contentType, size: up.size, markdown: up.markdown, ...up.attachmentId ? { attachmentId: up.attachmentId } : {} });
     } catch (error) {
       errors.push(error.message);
@@ -6768,7 +6922,7 @@ function writesUserText(tool) {
   return /^hoja_task(?:Create|Update|ReviewRequest|DecisionCreate)$|^hoja_comment(?:Create|Update)$|^hoja_projectUpdateCreate$|^hoja_knowledgeDoc(?:Create|Update)$/.test(tool);
 }
 function issueOf(args) {
-  const v = args?.taskId ?? args?.issueId ?? args?.input?.issueId ?? args?.id;
+  const v = args?.taskId ?? args?.issueId ?? args?.input?.taskId ?? args?.input?.issueId ?? args?.id;
   return typeof v === "string" && /^[A-Za-z][A-Za-z0-9]*-\d+/.test(v) ? v : void 0;
 }
 async function rewriteLocalMedia(client, args) {
@@ -7782,7 +7936,7 @@ function fitTrace(trace, limit = 8 * 1024 * 1024) {
 }
 
 // src/trace/collect.ts
-var PLUGIN_VERSION = "0.9.2";
+var PLUGIN_VERSION = "0.9.3";
 var HOJA_TASK_ENTRY2 = "hoja-task-link";
 var TASK_STATE_ENTRY = "pi-swarm-task-state";
 function hojaLinks(entries) {
@@ -8044,7 +8198,7 @@ async function uploadTrace(trace, issue, target2, reason) {
     method: "POST",
     headers: { ...auth, "content-type": "application/json" },
     signal: signal(),
-    body: JSON.stringify({ query: ATTACH, variables: { input: { issueId: issue, url, title: name, subtitle } } })
+    body: JSON.stringify({ query: ATTACH, variables: { input: { taskId: issue, url, title: name, subtitle } } })
   });
   const answer = await attached.text();
   let parsed;

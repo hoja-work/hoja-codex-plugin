@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { rewriteLocalMedia, runArtifactUpload, uploadFile, writesUserText, type ArtifactClient } from "../src/artifacts.ts";
+import { ARTIFACT_UPLOAD_TOOL, rewriteLocalMedia, runArtifactUpload, uploadFile, writesUserText, type ArtifactClient } from "../src/artifacts.ts";
 import { createProxy, type Fetch } from "../src/api-proxy.ts";
 
 /** A Hoja deployment with object storage: begin → presigned PUT → complete. */
@@ -26,7 +26,7 @@ function fakeDeployment() {
 			const key = [...stored.keys()].find(k => k.startsWith(m[1]))!;
 			return { status: 200, text: async () => JSON.stringify({ id: m[1], url: `/api/uploads/${key}`, absoluteUrl: `https://acme.hoja.work/api/uploads/${key}`,
 				contentType: key.endsWith(".png") ? "image/png" : "video/mp4", size: stored.get(key)!.length,
-				...(body.issueId ? { attachment: { id: `att-${m[1]}`, title: body.title } } : {}) }) };
+				...(body.taskId ? { attachment: { id: `att-${m[1]}`, title: body.title } } : {}) }) };
 		}
 		return { status: 404, text: async () => "{}" };
 	};
@@ -60,11 +60,21 @@ describe("artifact uploads", () => {
 
 	it("the tool reports per-file results and errors", async () => {
 		const { client } = fakeDeployment();
-		const res = await runArtifactUpload(client, { paths: [shot, join(dir, "missing.png")], issueId: "HOJA-2" });
+		const res = await runArtifactUpload(client, { paths: [shot, join(dir, "missing.png")], taskId: "HOJA-2" });
 		const body = JSON.parse(res.content[0].text);
 		expect(body.uploaded).toHaveLength(1);
+		expect(body.uploaded[0].attachmentId).toBe("att-blob1");
 		expect(body.errors[0]).toContain("no such file");
 		expect(res.isError).toBeUndefined();
+	});
+
+	it("completes with taskId (ADR-007 P8) and still accepts a legacy issueId argument", async () => {
+		const { client, calls } = fakeDeployment();
+		await runArtifactUpload(client, { paths: [shot], issueId: "HOJA-6" });
+		const complete = JSON.parse(calls.find(c => String(c.url).endsWith("/complete"))!.body);
+		expect(complete).toEqual({ taskId: "HOJA-6", title: "shot.png" });
+		expect(ARTIFACT_UPLOAD_TOOL.inputSchema.properties).toHaveProperty("taskId");
+		expect(ARTIFACT_UPLOAD_TOOL.inputSchema.properties).not.toHaveProperty("issueId");
 	});
 
 	it("rewrites existing local media paths in task text, once per file, and leaves other paths alone", async () => {

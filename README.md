@@ -86,7 +86,7 @@ Then work as usual, and type `hoja:setup` to check everything.
 Anything a person should see goes into Hoja as an upload, never as a local path
 (`/tmp/x.png`, `/root/...`, `file://`), because a path only opens on the machine that wrote it.
 
-- `hoja_artifactUpload` takes `paths` (and optionally `issueId`, `titles`, `ttlDays`). It
+- `hoja_artifactUpload` takes `paths` (and optionally `taskId`, `titles`, `ttlDays`). It
   sends each file straight to Hoja's storage (up to 512 MB, no base64), attaches it to the
   task, and returns a shareable URL plus Markdown to paste. Use the URLs as `mediaUrl` on
   decision options to let a person choose between many variants.

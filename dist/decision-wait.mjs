@@ -740,7 +740,7 @@ async function uploadFile(client, rawPath, opts = {}) {
   const done = await json(await client.hojaFetch(begin.completeUrl ?? `${client.origin}/api/uploads/${begin.id}/complete`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify(opts.issue ? { issueId: opts.issue, title } : {})
+    body: JSON.stringify(opts.issue ? { taskId: opts.issue, title } : {})
   }), `complete ${filename}`);
   const absoluteUrl = done.absoluteUrl ?? `${client.origin}${done.url}`;
   const contentType = String(done.contentType ?? begin.contentType ?? "");
@@ -754,7 +754,7 @@ var ARTIFACT_UPLOAD_TOOL = {
     type: "object",
     properties: {
       paths: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 50, description: "Local file paths to upload." },
-      issueId: { type: "string", description: "Task identifier (e.g. HOJA-123) to attach each file to." },
+      taskId: { type: "string", description: "Task identifier (e.g. HOJA-123) to attach each file to." },
       titles: { type: "array", items: { type: "string" }, description: "Optional titles, same order as paths." },
       ttlDays: { type: "integer", minimum: 1, maximum: 365, description: "Delete the files after this many days." }
     },
@@ -768,7 +768,7 @@ async function runArtifactUpload(client, args) {
   const errors = [];
   for (const [i, p] of paths.entries()) {
     try {
-      const up = await uploadFile(client, p, { issue: args.issueId, title: args.titles?.[i], ttlDays: args.ttlDays });
+      const up = await uploadFile(client, p, { issue: args.taskId ?? args.issueId, title: args.titles?.[i], ttlDays: args.ttlDays });
       results.push({ path: p, url: up.url, absoluteUrl: up.absoluteUrl, contentType: up.contentType, size: up.size, markdown: up.markdown, ...up.attachmentId ? { attachmentId: up.attachmentId } : {} });
     } catch (error) {
       errors.push(error.message);
@@ -781,7 +781,7 @@ function writesUserText(tool) {
   return /^hoja_task(?:Create|Update|ReviewRequest|DecisionCreate)$|^hoja_comment(?:Create|Update)$|^hoja_projectUpdateCreate$|^hoja_knowledgeDoc(?:Create|Update)$/.test(tool);
 }
 function issueOf(args) {
-  const v = args?.taskId ?? args?.issueId ?? args?.input?.issueId ?? args?.id;
+  const v = args?.taskId ?? args?.issueId ?? args?.input?.taskId ?? args?.input?.issueId ?? args?.id;
   return typeof v === "string" && /^[A-Za-z][A-Za-z0-9]*-\d+/.test(v) ? v : void 0;
 }
 async function rewriteLocalMedia(client, args) {
