@@ -1,6 +1,6 @@
 {
   "source": "cloverinternational/trebol",
-  "sourceCommit": "800f7ef65d01e262ff748069bec48e596eb6fa38",
+  "sourceCommit": "a2a445ea48d50da34a8b9d9f1f33631922d0d6e8",
   "files": {
     "packages/tools/taskmanage/src/task-manage.ts": "52155f1580af98e14c4725b4bce8b39795b968a21d9a59747f41b028dcdf0721",
     "packages/tools/taskmanage/src/swarm-validate.ts": "4d7da5a30e8b2bf5ec5bc044be969c786fbd4880cb62ede62def5d8027766a6f",
@@ -16,7 +16,7 @@
     ".pi/lib/runtime/tool-contract.ts": "01a3dae131799cd0662054eb34431efc2ebb713c450d860d4ecf653ad62c93cb",
     ".pi/lib/policy/swarm-annoyance-nudge.ts": "cbe0b2136fc1386e77cefc529270ea8f127d2ca9d68c33d7af84f803b1ab4447",
     ".pi/lib/policy/swarm-sleep-blocker.ts": "71504a3c66c64139ad7826aa98905b2836cba495654c64c0a1638512ebfa083b",
-    ".pi/lib/claw/hoja.ts": "fae4beeae5c7f6fa8515d410bf99bc8a94b6ec0b75e367fc57c63163af5b815c",
+    ".pi/lib/claw/hoja.ts": "be762c15c12910c792e2942ee57411497fd52ed38e79b161a17379a0c6140475",
     ".pi/lib/tools/swarm-hoja.contract.ts": "7a2da7f875a658d0b8e006439e12d4a3881b71ef97bd3e8e40c890e1e8e77d09",
     "extensions/hoja-mode/extension.ts": "3b628327f06a708e7594e03aeb34cec0f29a234617644164929aa9305b6e8211",
     "extensions/hoja-mode/lifecycle.ts": "df8d2abb4de50b48d343edf223ccd2f26e2e597993b836c3ccca0a25bb0ab8da",
@@ -43,7 +43,7 @@
     ".pi/test/tools/hoja-mode.test.ts": "d1fab825c83afc34e0d5e1f8be1c44987d7c17e812b9ac3832c399e6a5fe8b90",
     ".pi/test/tools/hoja-project.test.ts": "92bdc809e139e0adad999fa4e3d7bc95451cfdb8cf10aa192814f683c16bb84b",
     ".pi/test/tools/hoja-projects.test.ts": "94156f2d3df3870b3948e555410f00e396a685b16ae8922543f6236ec8a9e542",
-    ".pi/test/tools/hoja-publish.test.ts": "1993652ab0465163c7b4fad4c05944c071121369618945fc9ab0e4da6c187815",
+    ".pi/test/tools/hoja-publish.test.ts": "b126a06b21f8a35c79aa62e572ee4d8dbdf4a1cedf86d04f6aa939be7e338b01",
     ".pi/test/tools/hoja-recovery-cache.test.ts": "e638eabbd278d9c613e275f3b89b544e49180fa1bd2dbad799884e0b2a211e32",
     ".pi/test/tools/hoja-recovery.test.ts": "14264b559e416590cfb53d6b73641bf4abfba3db47719b9ed05c0bec012fb7c6",
     "packages/tools/taskmanage/test/call-label.test.ts": "345297c0cea54b8c5ff89fc6874fd013cd4542e460def100e7446d57aa595e71",

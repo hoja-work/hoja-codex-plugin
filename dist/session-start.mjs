@@ -1877,90 +1877,143 @@ var HojaArtifactRefusal = class extends HojaRequestError {
 };
 var HojaProjectError = class extends Error {
 };
-var ARTIFACT_TITLE_MAX = 120;
-var DESCRIPTION_MAX_CHARS = 4e3;
-var QUESTION_MAX_CHARS = 300;
-var MAX_QUESTIONS = 40;
-var ANSWER_MAX_CHARS = 1500;
-var EVIDENCE_MAX_CHARS = 500;
-var MAX_ANSWERED_ITEMS = 40;
-function escapeHtml(value) {
-  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
+var ARTIFACT_TITLE_MAX = 80;
+var ARTIFACT_CONTENT_MAX_BYTES = 24e3;
+var GOAL_MAX = 280;
+var TEXT_MAX = 4e3;
+var LABEL_MAX = 160;
+var TEXT_TITLE_MAX = 60;
+var CHECKLIST_PER_BLOCK = 10;
+var MAX_BLOCKS = 12;
+var COMPLETION_CHECKLIST_BLOCKS = 6;
+var EVIDENCE_REF_MAX = 500;
+var UNTITLED = "(untitled criterion)";
 var oneLine = (value, max) => {
   const text3 = String(value ?? "").replace(/\s*\r?\n\s*/g, " ").replace(/\s+/g, " ").trim();
   return text3.length > max ? `${text3.slice(0, max - 1)}\u2026` : text3;
 };
-var clip = (value, max) => value.length > max ? { text: value.slice(0, max), hidden: value.length - max } : { text: value, hidden: 0 };
-function paragraphsHtml(text3, max) {
-  const { text: shown, hidden } = clip(String(text3 ?? "").replace(/\r\n?/g, "\n").trim(), max);
-  const body = shown.split(/\n{2,}/).map((paragraph) => paragraph.trim()).filter(Boolean).map((paragraph) => `<p>${escapeHtml(paragraph).replace(/\n/g, "<br>")}</p>`).join("");
-  return hidden ? `${body}<p class="more">and ${hidden} more characters</p>` : body;
+function plainText(value) {
+  return String(value ?? "").replace(/\[([^\]\r\n]*)\]\([^)\r\n]*\)/g, "$1").replace(/[*`]/g, "").replace(/\s+/g, " ").trim();
 }
-function evidenceHtml(evidence) {
-  const refs = evidence.split(";").map((ref) => oneLine(ref, EVIDENCE_MAX_CHARS)).filter(Boolean);
-  return refs.map((ref) => `<code>${escapeHtml(ref)}</code>`).join(" ");
+var isAnswered = (question) => String(question.answer ?? "").trim().length > 0;
+var labelOf = (question) => oneLine(question.text, LABEL_MAX) || UNTITLED;
+var tailLine = (hidden) => `
+
+\u2026 and ${hidden} more characters`;
+function cutText(value, max) {
+  const text3 = value.replace(/\r\n?/g, "\n").trim();
+  if (text3.length <= max) return text3;
+  let hidden = text3.length;
+  let keep = 0;
+  for (let i = 0; i < 5; i += 1) {
+    keep = max - tailLine(hidden).length;
+    if (/[\uD800-\uDBFF]/.test(text3.charAt(keep - 1))) keep -= 1;
+    const next = text3.length - keep;
+    if (next === hidden) break;
+    hidden = next;
+  }
+  return text3.slice(0, keep) + tailLine(text3.length - keep);
 }
-var PAGE_STYLE = [
-  ":root { color-scheme: light dark; }",
-  "html, body { margin: 0; padding: 0; background: transparent; color: inherit; }",
-  'body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; padding: 12px 14px; max-width: 100%; overflow-x: hidden; overflow-wrap: anywhere; }',
-  "h1 { font-size: 17px; line-height: 1.3; font-weight: 650; margin: 0 0 6px; }",
-  "h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; margin: 14px 0 6px; }",
-  "p { margin: 0 0 8px; }",
-  ".meta, .more, .summary { font-size: 13px; opacity: 0.75; margin: 0 0 8px; }",
-  ".card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; padding: 10px 12px; }",
-  "ul, ol { margin: 0; padding: 0; list-style: none; }",
-  ".checklist li { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; }",
-  ".checklist .mark { flex: none; min-width: 1em; text-align: center; }",
-  ".checklist .open { opacity: 0.8; }",
-  "ol.answers { list-style: decimal; padding-left: 1.4em; }",
-  "ol.answers li { margin: 0 0 12px; }",
-  ".answer { margin-top: 2px; }",
-  ".evidence { font-size: 13px; opacity: 0.8; margin-top: 4px; }",
-  "code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 4px; padding: 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; }"
-].join("\n");
-function pageHtml(title, body) {
-  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body>${body}</body></html>`;
+function splitDescription(description) {
+  const raw = description.replace(/\r\n?/g, "\n").trim();
+  const paragraphBreak = raw.search(/\n\s*\n/);
+  const paragraph = paragraphBreak < 0 ? raw : raw.slice(0, paragraphBreak);
+  const sentence = /^[\s\S]*?[.!?](?=\s|$)/.exec(paragraph);
+  const head = sentence ? sentence[0] : paragraph;
+  return { head, rest: raw.slice(head.length).trim() };
 }
-function checklistHtml(questions) {
-  const shown = questions.slice(0, MAX_QUESTIONS);
-  const items = shown.map((question) => {
-    const done = !!String(question.answer ?? "").trim();
-    const label = oneLine(question.text, QUESTION_MAX_CHARS) || "(untitled criterion)";
-    return `<li class="${done ? "done" : "open"}"><span class="mark" aria-hidden="true">${done ? "&#10003;" : "&#9675;"}</span><span>${escapeHtml(label)}</span></li>`;
-  }).join("");
-  const hidden = questions.length - shown.length;
-  return `<ul class="checklist">${items}</ul>${hidden > 0 ? `<p class="more">and ${hidden} more</p>` : ""}`;
+function checklistBlocks(items, budget, leftOutNote) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += CHECKLIST_PER_BLOCK) chunks.push(items.slice(i, i + CHECKLIST_PER_BLOCK));
+  const overflow = chunks.length > budget;
+  const shown = overflow ? chunks.slice(0, Math.max(0, budget - 1)) : chunks;
+  const blocks = shown.map((chunk, index) => ({
+    type: "checklist",
+    ...index === 0 ? { title: "Acceptance criteria" } : {},
+    items: chunk
+  }));
+  if (overflow) blocks.push({ type: "note", tone: "info", text: leftOutNote(items.length - shown.length * CHECKLIST_PER_BLOCK) });
+  return blocks;
+}
+var bodyOf = (text3) => text3.slice(0, tailMatchIndex(text3));
+function tailMatchIndex(text3) {
+  const match = /\n\n… and \d+ more characters$/.exec(text3);
+  return match ? match.index : text3.length;
+}
+function halveText(text3) {
+  const body = bodyOf(text3);
+  const previouslyHidden = Number(/\d+/.exec(text3.slice(body.length))?.[0] ?? 0);
+  const keep = Math.floor(body.length / 2);
+  return `${body.slice(0, keep)}${tailLine(previouslyHidden + body.length - keep)}`;
+}
+function fitBriefContent(brief) {
+  const work = JSON.parse(JSON.stringify(brief));
+  const bytes = (value) => new TextEncoder().encode(value).length;
+  let content = JSON.stringify(work);
+  while (bytes(content) > ARTIFACT_CONTENT_MAX_BYTES) {
+    const texts = work.blocks.flatMap((block) => block.type === "text" ? [block] : []).filter((block) => bodyOf(block.text).length > 0).sort((a, b) => b.text.length - a.text.length);
+    if (texts.length) {
+      texts[0].text = halveText(texts[0].text);
+    } else {
+      const items = work.blocks.flatMap((block) => block.type === "checklist" ? block.items : []);
+      const widest = items.reduce((best, item) => !best || item.label.length > best.label.length ? item : best, void 0);
+      if (!widest || widest.label.length <= 20) break;
+      widest.label = `${widest.label.slice(0, Math.max(20, Math.floor(widest.label.length / 2)) - 1)}\u2026`;
+    }
+    content = JSON.stringify(work);
+  }
+  return content;
+}
+function artifactOf(title, brief) {
+  return { title, kind: "component", content: fitBriefContent(brief) };
 }
 function buildTaskArtifact(brief) {
   const title = oneLine(brief.title, ARTIFACT_TITLE_MAX) || "Task";
-  const parts2 = [`<h1>${escapeHtml(title)}</h1>`];
-  if (brief.parentIdentifier) parts2.push(`<p class="meta">Sub-task of ${escapeHtml(oneLine(brief.parentIdentifier, 64))}</p>`);
-  if (String(brief.description ?? "").trim()) parts2.push(`<div class="card">${paragraphsHtml(String(brief.description), DESCRIPTION_MAX_CHARS)}</div>`);
+  const { head, rest } = splitDescription(String(brief.description ?? ""));
+  const blocks = [];
+  const parent = oneLine(brief.parentIdentifier ?? "", 64);
+  if (parent) blocks.push({ type: "facts", items: [{ label: "Sub-task of", value: parent }] });
+  if (rest) blocks.push({ type: "text", text: cutText(rest, TEXT_MAX) });
   const questions = brief.questions ?? [];
-  if (questions.length) {
-    const answered = questions.filter((question) => String(question.answer ?? "").trim()).length;
-    parts2.push(`<h2>Acceptance criteria (${answered} of ${questions.length} answered)</h2>${checklistHtml(questions)}`);
-  }
-  return { title, kind: "html", content: pageHtml(title, parts2.join("")) };
+  blocks.push(...checklistBlocks(
+    questions.map((question) => ({ label: labelOf(question), done: isAnswered(question) })),
+    MAX_BLOCKS - blocks.length,
+    (count2) => `and ${count2} more acceptance criteria`
+  ));
+  if (!blocks.length) blocks.push({ type: "note", tone: "info", text: "No acceptance criteria yet." });
+  const goal = oneLine(plainText(head), GOAL_MAX) || oneLine(brief.title, GOAL_MAX) || "Task";
+  return artifactOf(title, { kind: "brief", goal, blocks });
 }
 function buildCompletionArtifact(input2) {
   const title = oneLine(`Evidence: ${input2.title || "task"}`, ARTIFACT_TITLE_MAX);
   const questions = input2.questions;
-  const answered = questions.filter((question) => String(question.answer ?? "").trim()).length;
-  const summary2 = questions.length ? `${answered} of ${questions.length} acceptance criteria answered.` : "No acceptance criteria.";
-  const shown = questions.slice(0, MAX_ANSWERED_ITEMS);
-  const items = shown.map((question) => {
-    const answer = clip(String(question.answer ?? "").replace(/\r\n?/g, "\n").trim(), ANSWER_MAX_CHARS);
-    const answerHtml = answer.text ? `<div class="answer">${escapeHtml(answer.text).replace(/\n/g, "<br>")}${answer.hidden ? `<div class="more">and ${answer.hidden} more characters</div>` : ""}</div>` : `<div class="answer"><em>(unanswered)</em></div>`;
-    const evidence = String(question.evidence ?? "").trim();
-    const evidenceHtmlText = evidence ? `<div class="evidence">Evidence: ${evidenceHtml(evidence)}</div>` : "";
-    return `<li><strong>${escapeHtml(oneLine(question.text, QUESTION_MAX_CHARS) || "(untitled criterion)")}</strong>${answerHtml}${evidenceHtmlText}</li>`;
-  }).join("");
-  const hidden = questions.length - shown.length;
-  const body = `<h1>${escapeHtml(title)}</h1><p class="summary">${escapeHtml(summary2)}</p>` + (items ? `<ol class="answers">${items}</ol>` : "") + (hidden > 0 ? `<p class="more">and ${hidden} more</p>` : "");
-  return { title, kind: "html", content: pageHtml(title, body) };
+  const answered = questions.flatMap((question, index) => isAnswered(question) ? [{ question, number: index + 1 }] : []);
+  const goal = questions.length ? `${answered.length} of ${questions.length} acceptance criteria answered.` : "No acceptance criteria.";
+  const blocks = checklistBlocks(
+    questions.map((question) => ({ label: labelOf(question), done: isAnswered(question) })),
+    COMPLETION_CHECKLIST_BLOCKS,
+    (count2) => `and ${count2} more acceptance criteria`
+  );
+  const room = MAX_BLOCKS - blocks.length;
+  const shownCount = answered.length > room ? room - 1 : answered.length;
+  for (const { question, number } of answered.slice(0, shownCount)) {
+    const prefix = `${number}. `;
+    blocks.push({
+      type: "text",
+      title: prefix + (oneLine(question.text, TEXT_TITLE_MAX - prefix.length) || UNTITLED),
+      text: answerText(question)
+    });
+  }
+  if (answered.length > shownCount) blocks.push({ type: "note", tone: "info", text: `and ${answered.length - shownCount} more answers` });
+  if (!blocks.length) blocks.push({ type: "note", tone: "info", text: "No acceptance criteria." });
+  return artifactOf(title, { kind: "brief", goal, blocks });
+}
+function answerText(question) {
+  const answer = String(question.answer ?? "").replace(/\r\n?/g, "\n").trim();
+  const refs = String(question.evidence ?? "").split(";").map((ref) => oneLine(ref.replace(/`/g, "'"), EVIDENCE_REF_MAX)).filter(Boolean).map((ref) => `\`${ref}\``).join(" ");
+  return cutText(refs ? `${answer}
+
+${refs}` : answer, TEXT_MAX);
 }
 var ARTIFACT_LINK = String.raw`\[[^\]\r\n]{0,200}\]\(/workspace/artifacts/[A-Za-z0-9_-]{1,64}(?:\?v=\d+)?\)`;
 var LEADING_ARTIFACT_LINE = new RegExp(`^${ARTIFACT_LINK}(?:\\r?\\n\\r?\\n|\\s*$)`);
@@ -3353,7 +3406,7 @@ function buildTaskFilter(params = {}) {
   if (params.createdBefore) clauses.push({ createdAt: { lt: instant(params.createdBefore, "createdBefore") } });
   return clauses.length === 0 ? {} : clauses.length === 1 ? clauses[0] : { and: clauses };
 }
-var clip2 = (value, limit) => {
+var clip = (value, limit) => {
   const body = value ?? "";
   return body.length <= limit ? body : `${body.slice(0, limit)}\u2026 [truncated: ${body.length - limit} more characters]`;
 };
@@ -3402,7 +3455,7 @@ function hojaTools(client) {
           })).task ?? null;
           if (!detail) return text2({ error: `issue ${wanted} not found. Check the identifier (TEAM-NUMBER).` }, true);
           const { comments: rawComments, ...issue } = detail;
-          const comments = (rawComments?.nodes ?? []).map((c) => ({ author: c.user?.name ?? "unknown", createdAt: c.createdAt, body: clip2(c.body, COMMENT_BODY_LIMIT) }));
+          const comments = (rawComments?.nodes ?? []).map((c) => ({ author: c.user?.name ?? "unknown", createdAt: c.createdAt, body: clip(c.body, COMMENT_BODY_LIMIT) }));
           return text2({
             ...issue,
             comments,
@@ -3928,7 +3981,7 @@ function clipMiddle(text3, max) {
 \u2026 [${omitted} chars omitted] \u2026
 ${text3.slice(text3.length - tail).replace(/^[\uDC00-\uDFFF]/, "")}`;
 }
-function clip3(text3, max, counted = true) {
+function clip2(text3, max, counted = true) {
   if (text3.length <= max) return text3;
   const head = text3.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
   return counted ? `${head}\u2026 [+${text3.length - head.length} chars]` : `${head.trimEnd()}\u2026`;
@@ -3953,7 +4006,7 @@ function inputPreview(tool, input2) {
 }
 function toolLabel(tool, input2) {
   const preview = inputPreview(tool, input2).split("\n")[0];
-  return preview && preview !== "{}" ? `${tool} \xB7 ${clip3(preview, 100, false)}` : tool;
+  return preview && preview !== "{}" ? `${tool} \xB7 ${clip2(preview, 100, false)}` : tool;
 }
 
 // src/trace/recorder.ts
@@ -3985,7 +4038,7 @@ var TraceRecorder = class {
         return String(value);
       }
     })();
-    return s ? clip3(this.redactor.scrub(s), max) : void 0;
+    return s ? clip2(this.redactor.scrub(s), max) : void 0;
   }
   /** Whole content (scrubbed), for hooks-only traces: prompts, tool inputs, outputs and errors. */
   content(value) {
@@ -7376,7 +7429,7 @@ var Builder = class {
   }
   preview(value, max) {
     if (!this.full || !value) return void 0;
-    return clip3(this.redactor.scrub(value), max);
+    return clip2(this.redactor.scrub(value), max);
   }
   add(span) {
     this.spans.push(span);
@@ -7454,7 +7507,7 @@ var Builder = class {
             parentId: rootId,
             kind: "turn",
             status: "running",
-            name: this.full ? clip3(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`,
+            name: this.full ? clip2(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`,
             start: ts ?? lastSeen ?? (/* @__PURE__ */ new Date(0)).toISOString(),
             attrs: { index: this.turnCount, ...this.full ? { prompt: this.content(prompt) } : {} }
           });
@@ -7588,7 +7641,7 @@ var Builder = class {
         if (p.type === "message" && p.role === "user") {
           const text3 = (Array.isArray(p.content) ? p.content : []).filter((c) => typeof c?.text === "string").map((c) => c.text).join("\n");
           if (text3 && !ROLLOUT_INJECTED.test(text3) && turn && !turn.attrs?.prompt) {
-            turn.name = this.full ? clip3(firstLine(this.redactor.scrub(text3)), 90, false) : turn.name;
+            turn.name = this.full ? clip2(firstLine(this.redactor.scrub(text3)), 90, false) : turn.name;
             if (this.full) turn.attrs = { ...turn.attrs, prompt: this.content(text3) };
             this.firstPrompt ??= text3;
           }
@@ -7677,7 +7730,7 @@ ${text3}` : text3);
         closeTurn(lastSeen);
         this.turnCount++;
         const prompt = agyUserRequest(e.content);
-        turn = this.add({ id: `turn:${this.turnCount}`, parentId: rootId, kind: "turn", status: "running", start: ts ?? lastSeen ?? (/* @__PURE__ */ new Date(0)).toISOString(), name: this.full ? clip3(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`, attrs: { index: this.turnCount, ...this.full ? { prompt: this.content(prompt) } : {} } });
+        turn = this.add({ id: `turn:${this.turnCount}`, parentId: rootId, kind: "turn", status: "running", start: ts ?? lastSeen ?? (/* @__PURE__ */ new Date(0)).toISOString(), name: this.full ? clip2(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`, attrs: { index: this.turnCount, ...this.full ? { prompt: this.content(prompt) } : {} } });
         this.firstPrompt ??= prompt;
         pending = [];
       } else if (e.type === "PLANNER_RESPONSE") {
@@ -7734,7 +7787,7 @@ ${text3}` : text3);
   taskEvents(tool, input2, at, spanId) {
     if (tool !== "TaskManage" || !at || !Array.isArray(input2?.operations)) return;
     for (const op of input2.operations) {
-      if (op?.op === "create") this.events.push({ at, kind: "task", spanId, message: `Task created: ${clip3(String(op.subject ?? ""), 120)}`, attrs: { op: "create", status: op.status } });
+      if (op?.op === "create") this.events.push({ at, kind: "task", spanId, message: `Task created: ${clip2(String(op.subject ?? ""), 120)}`, attrs: { op: "create", status: op.status } });
       else if (op?.op === "update" && (op.status || op.active)) {
         const id = typeof op.taskId === "string" ? `#${op.taskId}` : "task";
         this.events.push({ at, kind: "task", spanId, message: `${id} \u2192 ${op.status ?? "focused"}`, attrs: { op: "update", taskId: op.taskId, status: op.status } });
@@ -7770,7 +7823,7 @@ ${text3}` : text3);
           turn.status = "ok";
         }
         turnIndex++;
-        turn = this.add({ id: `turn:${turnIndex}`, parentId: rootId, kind: "turn", status: "running", start: h.at, name: this.full && h.prompt ? clip3(firstLine(h.prompt), 90, false) : `Turn ${turnIndex}`, attrs: { index: turnIndex, ...this.full && h.prompt ? { prompt: h.prompt } : {} } });
+        turn = this.add({ id: `turn:${turnIndex}`, parentId: rootId, kind: "turn", status: "running", start: h.at, name: this.full && h.prompt ? clip2(firstLine(h.prompt), 90, false) : `Turn ${turnIndex}`, attrs: { index: turnIndex, ...this.full && h.prompt ? { prompt: h.prompt } : {} } });
         this.firstPrompt ??= h.prompt;
       }
       if (hooksOnly && (h.event === "Stop" || h.event === "StopFailure") && !h.agentId && turn && !turn.end) {
@@ -7788,7 +7841,7 @@ ${text3}` : text3);
           id: `tool:${h.toolUseId}`,
           parentId: h.agentId ? `agent:${h.agentId}` : turn?.id ?? rootId,
           kind: "tool",
-          name: this.full && (h.label ?? h.input) ? `${tool} \xB7 ${clip3(firstLine(h.label ?? h.input ?? ""), 100, false)}` : tool,
+          name: this.full && (h.label ?? h.input) ? `${tool} \xB7 ${clip2(firstLine(h.label ?? h.input ?? ""), 100, false)}` : tool,
           start: h.at,
           status: "running",
           agentId: h.agentId,
@@ -7852,7 +7905,7 @@ function buildTrace(input2) {
       id: `agent:${sub.agentId}`,
       parentId: parentTool?.id ?? rootId,
       kind: "subagent",
-      name: [sub.agentType, sub.description ? clip3(b.redactor.scrub(sub.description), 80, false) : void 0].filter(Boolean).join(" \xB7 ") || "subagent",
+      name: [sub.agentType, sub.description ? clip2(b.redactor.scrub(sub.description), 80, false) : void 0].filter(Boolean).join(" \xB7 ") || "subagent",
       start: stamps2[0] ?? "",
       end: stamps2.at(-1),
       durationMs: between(stamps2[0], stamps2.at(-1)),
@@ -7908,7 +7961,7 @@ function buildTrace(input2) {
     b.truncated.push(`${spans.length - maxSpans} spans past the ${maxSpans}-span limit were dropped`);
     spans = spans.slice(0, maxSpans);
   }
-  const title = b.title ?? (b.firstPrompt ? clip3(firstLine(b.redactor.scrub(b.firstPrompt)), 90, false) : void 0);
+  const title = b.title ?? (b.firstPrompt ? clip2(firstLine(b.redactor.scrub(b.firstPrompt)), 90, false) : void 0);
   const trace = {
     schema: TRACE_SCHEMA,
     id: `${input2.sessionId}@${root.end}`,
