@@ -1,9 +1,13 @@
 import { describe as group, expect, it } from "vitest";
-import { HojaClient, HojaProjectError, HojaRequestError, type IssueView } from "../../lib/claw/hoja.ts";
 import {
-	HOJA_TASK_ENTRY, publicationNote, publishBatch, replayHojaRecords, taskMarker,
+	ARTIFACT_CONTENT_MAX_BYTES, buildCompletionArtifact, buildTaskArtifact, fitBriefContent, HojaArtifactRefusal, HojaClient,
+	HojaProjectError, HojaRequestError, stripArtifactLine, type HojaBrief, type IssueView,
+} from "../../lib/claw/hoja.ts";
+import {
+	HOJA_TASK_ENTRY, publicationNote, publishBatch, readbackMismatch, replayHojaRecords, taskMarker,
 	type HojaRecords, type HojaTaskRecord, type HojaWriter,
 } from "../../../extensions/hoja-mode/publish.ts";
+import { commentDigest, syncTask, taskFacts } from "../../../extensions/hoja-mode/lifecycle.ts";
 import { HOJA_RULE, registerHojaMode } from "../../../extensions/hoja-mode/extension.ts";
 
 const SESSION = "session-abc";
@@ -667,5 +671,375 @@ group("project resolution", () => {
 		const note = publicationNote(outcome) ?? "";
 		expect(note).toContain("no Hoja project is configured");
 		expect(note).toContain(".pi/config/hoja.json");
+	});
+});
+
+group("task artifacts (HOJ-1038)", () => {
+	const SERVER_LINE = "[Ship it](/workspace/artifacts/art_1-abc?v=1)";
+	const RESOLVED = {
+		teamId: "t", teamKey: "TREBOL", projectId: "p", project: "Trebol", assigneeId: "a", assignee: "Luis",
+		states: { "in progress": "s1", todo: "s2", done: "s3" },
+	} as any;
+	/** Scripted GraphQL replies; every request body is recorded so a test can read exactly what was sent. */
+	const scripted = (...replies: unknown[]) => {
+		const requests: { query: string; variables: any }[] = [];
+		const client = new HojaClient({
+			url: "https://hoja.test/graphql", token: "t",
+			fetch: async (_url, init) => {
+				requests.push(JSON.parse(init.body));
+				const reply = replies.shift();
+				if (reply === undefined) throw new Error("unexpected extra request");
+				return { status: 200, text: async () => JSON.stringify(reply) };
+			},
+		});
+		return { client, requests };
+	};
+	const created = { data: { taskCreate: { success: true, task: { id: "i1", identifier: "TREBOL-1" } } } };
+	const artifactRefused = { errors: [{ message: 'Variable "$input" got invalid value', extensions: { code: "BAD_USER_INPUT", field: "artifact" } }] };
+	const oldServer = { errors: [{ message: 'Variable "$input" got invalid value; Field "artifact" is not defined by type "TaskCreateInput".' }] };
+	const bytes = (text: string) => new TextEncoder().encode(text).length;
+
+	const brief = (artifact: { content: string }) => JSON.parse(artifact.content) as { kind: string; goal: string; blocks: any[]; title?: unknown };
+	/** Every string is non-empty and every array has at least one entry: the server refuses both. */
+	const assertNoEmpty = (value: unknown, path = "brief"): void => {
+		if (typeof value === "string") { expect(value.length, path).toBeGreaterThan(0); return; }
+		if (Array.isArray(value)) {
+			expect(value.length, path).toBeGreaterThan(0);
+			value.forEach((item, index) => assertNoEmpty(item, `${path}[${index}]`));
+			return;
+		}
+		if (value && typeof value === "object") for (const [key, item] of Object.entries(value)) assertNoEmpty(item, `${path}.${key}`);
+	};
+	const questionsOf = (count: number, answered = false) => Array.from({ length: count }, (_, i) => ({ text: `Criterion ${i + 1}`, ...(answered ? { answer: "yes" } : {}) }));
+
+	it("sends a component brief with the task and leaves the description exactly as before", async () => {
+		const { client, requests } = scripted(created);
+		await client.createIssue(RESOLVED, "Ship board", "Body text", "In Progress", {
+			brief: { description: "Body text", questions: [{ text: "Tests pass" }], parentIdentifier: "TREBOL-0" },
+		});
+		const input = requests[0].variables.input;
+		expect(input.description).toBe("Body text");
+		expect(input.artifact).toMatchObject({ title: "Ship board", kind: "component" });
+		expect(input.artifact.content).toContain("Tests pass");
+		expect(input.artifact.content).toContain("Sub-task of");
+		expect(input.artifact).not.toHaveProperty("height");
+	});
+
+	it("builds a task brief from a description, questions and a parent", () => {
+		const artifact = buildTaskArtifact({
+			title: "Ship board",
+			description: "Ship the board. Then more details.\n\nSecond paragraph.",
+			questions: [{ text: "Tests pass", answer: "yes" }, { text: "Docs" }],
+			parentIdentifier: "TREBOL-0",
+		});
+		expect(artifact).toEqual({ title: "Ship board", kind: "component", content: expect.any(String) });
+		const parsed = brief(artifact);
+		expect(parsed.kind).toBe("brief");
+		expect(parsed).not.toHaveProperty("title");
+		expect(parsed.goal).toBe("Ship the board.");
+		expect(parsed.blocks).toEqual([
+			{ type: "facts", items: [{ label: "Sub-task of", value: "TREBOL-0" }] },
+			{ type: "text", text: "Then more details.\n\nSecond paragraph." },
+			{ type: "checklist", title: "Acceptance criteria", items: [{ label: "Tests pass", done: true }, { label: "Docs", done: false }] },
+		]);
+		assertNoEmpty(parsed);
+	});
+
+	it("uses the task title as the goal when there is no description, and omits the text block", () => {
+		const parsed = brief(buildTaskArtifact({ title: "Fix login", questions: [{ text: "Q1" }] }));
+		expect(parsed.goal).toBe("Fix login");
+		expect(parsed.blocks).toEqual([{ type: "checklist", title: "Acceptance criteria", items: [{ label: "Q1", done: false }] }]);
+		assertNoEmpty(parsed);
+	});
+
+	it("emits the 'No acceptance criteria yet.' note when there is nothing else to show", () => {
+		const artifact = buildTaskArtifact({ title: "Bare" });
+		const parsed = brief(artifact);
+		expect(parsed.goal).toBe("Bare");
+		expect(parsed.blocks).toEqual([{ type: "note", tone: "info", text: "No acceptance criteria yet." }]);
+		assertNoEmpty(parsed);
+	});
+
+	it("cuts the artifact title to 80 characters with an ellipsis, and uses 'Task' for an empty title", () => {
+		const long = buildTaskArtifact({ title: "a".repeat(100) });
+		expect(long.title).toHaveLength(80);
+		expect(long.title.endsWith("…")).toBe(true);
+		expect(buildTaskArtifact({ title: "   " }).title).toBe("Task");
+	});
+
+	it("keeps underscores in the goal and drops backticks, emphasis marks and link targets", () => {
+		const parsed = brief(buildTaskArtifact({ title: "T", description: "Task `has_service` must [see docs](https://x.test) *now*. Later." }));
+		expect(parsed.goal).toBe("Task has_service must see docs now.");
+	});
+
+	it("gives 25 criteria three checklist blocks of 10, 10 and 5, only the first titled", () => {
+		const parsed = brief(buildTaskArtifact({ title: "Many", questions: questionsOf(25) }));
+		const checklists = parsed.blocks.filter((block) => block.type === "checklist");
+		expect(checklists.map((block) => block.items.length)).toEqual([10, 10, 5]);
+		expect(checklists.map((block) => block.title)).toEqual(["Acceptance criteria", undefined, undefined]);
+		assertNoEmpty(parsed);
+	});
+
+	it("never exceeds 12 blocks, and ends an overflow with the 'and N more' note", () => {
+		const parsed = brief(buildTaskArtifact({ title: "Huge", questions: questionsOf(200) }));
+		expect(parsed.blocks.length).toBeLessThanOrEqual(12);
+		expect(parsed.blocks).toHaveLength(12);
+		expect(parsed.blocks.at(-1)).toEqual({ type: "note", tone: "info", text: "and 90 more acceptance criteria" });
+		assertNoEmpty(parsed);
+
+		const withContext = brief(buildTaskArtifact({ title: "Huge", description: "Goal.\n\nMore text.", parentIdentifier: "TREBOL-9", questions: questionsOf(200) }));
+		expect(withContext.blocks.length).toBeLessThanOrEqual(12);
+		expect(withContext.blocks.at(-1).type).toBe("note");
+		assertNoEmpty(withContext);
+	});
+
+	it("cuts a long description to 4000 characters in total, with an accurate 'and N more characters' line", () => {
+		const rest = "a".repeat(5000);
+		const parsed = brief(buildTaskArtifact({ title: "Long", description: `Goal sentence.\n\n${rest}` }));
+		const text = parsed.blocks.find((block) => block.type === "text").text as string;
+		expect(text.length).toBeLessThanOrEqual(4000);
+		const match = /\n\n… and (\d+) more characters$/.exec(text);
+		expect(match).not.toBeNull();
+		const kept = text.slice(0, match!.index).length;
+		expect(kept + Number(match![1])).toBe(rest.length);
+		assertNoEmpty(parsed);
+	});
+
+	it("carries hostile text as plain data inside the JSON, with no HTML produced", () => {
+		const artifact = buildTaskArtifact({
+			title: '<script>alert("x")</script>',
+			description: 'Plain goal.\n\n<img src="https://evil.example/a.png" onerror="alert(1)">',
+			questions: [{ text: '"><script>steal()</script>' }],
+			parentIdentifier: "<b>TREBOL-9</b>",
+		});
+		expect(artifact.kind).toBe("component");
+		expect(artifact.title).toBe('<script>alert("x")</script>');
+		expect(brief(artifact).blocks[1].text).toContain('<img src="https://evil.example/a.png"');
+		expect(brief(artifact).blocks[0].items[0].value).toBe("<b>TREBOL-9</b>");
+	});
+
+	it("builds the completion brief: goal, ticks, and one text block per answer with its evidence", () => {
+		const artifact = buildCompletionArtifact({ title: "Ship", questions: [
+			{ text: "Tests pass", answer: "Yes", evidence: "npm test; .pi/test/x.test.ts#L3" },
+			{ text: "Docs", answer: "" },
+			{ text: "Lint", answer: "ok" },
+		] });
+		expect(artifact.title).toBe("Evidence: Ship");
+		expect(artifact.kind).toBe("component");
+		const parsed = brief(artifact);
+		expect(parsed.kind).toBe("brief");
+		expect(parsed).not.toHaveProperty("title");
+		expect(parsed.goal).toBe("2 of 3 acceptance criteria answered.");
+		expect(parsed.blocks).toEqual([
+			{ type: "checklist", title: "Acceptance criteria", items: [
+				{ label: "Tests pass", done: true }, { label: "Docs", done: false }, { label: "Lint", done: true },
+			] },
+			{ type: "text", title: "1. Tests pass", text: "Yes\n\n`npm test` `.pi/test/x.test.ts#L3`" },
+			{ type: "text", title: "3. Lint", text: "ok" },
+		]);
+		assertNoEmpty(parsed);
+	});
+
+	it("gives the completion brief a goal and a note when there are no criteria, and a note after too many answers", () => {
+		expect(brief(buildCompletionArtifact({ title: "Ship", questions: [] }))).toMatchObject({
+			goal: "No acceptance criteria.", blocks: [{ type: "note", text: "No acceptance criteria." }],
+		});
+		const many = brief(buildCompletionArtifact({ title: "Ship", questions: questionsOf(15, true) }));
+		expect(many.blocks).toHaveLength(12);
+		expect(many.blocks.at(-1)).toEqual({ type: "note", tone: "info", text: "and 6 more answers" });
+		assertNoEmpty(many);
+	});
+
+	it("cuts the completion title to 80 characters and each answer's title to 60", () => {
+		expect(buildCompletionArtifact({ title: "x".repeat(200), questions: [] }).title).toHaveLength(80);
+		const parsed = brief(buildCompletionArtifact({ title: "Ship", questions: [{ text: "q".repeat(200), answer: "a" }] }));
+		expect(parsed.blocks[1].title.length).toBeLessThanOrEqual(60);
+		expect(parsed.blocks[1].title.startsWith("1. ")).toBe(true);
+	});
+
+	it("shortens the longest text blocks until the content is within the byte limit, keeping valid tails", () => {
+		const block = (n: number) => ({ type: "text", title: `T${n}`, text: "中".repeat(4000) });
+		const oversize = { kind: "brief" as const, goal: "Goal.", blocks: [block(1), block(2), block(3)] };
+		expect(new TextEncoder().encode(JSON.stringify(oversize)).length).toBeGreaterThan(ARTIFACT_CONTENT_MAX_BYTES);
+		const content = fitBriefContent(oversize);
+		expect(new TextEncoder().encode(content).length).toBeLessThanOrEqual(ARTIFACT_CONTENT_MAX_BYTES);
+		const fitted = JSON.parse(content);
+		const halved = fitted.blocks.filter((item: { text: string }) => /\n\n… and \d+ more characters$/.test(item.text));
+		expect(halved.length).toBeGreaterThan(0);
+		for (const item of halved) {
+			const hidden = Number(/(\d+) more characters$/.exec(item.text)![1]);
+			expect(item.text.slice(0, item.text.indexOf("\n\n… and ")).length + hidden).toBe(4000);
+		}
+		assertNoEmpty(fitted);
+	});
+
+	it("shortens checklist labels when there is no text left to shorten, and leaves a small brief unchanged", () => {
+		const labels = Array.from({ length: 90 }, () => ({ label: "中".repeat(160), done: false }));
+		const oversize: HojaBrief = { kind: "brief", goal: "Goal.", blocks: [
+			{ type: "checklist", title: "Acceptance criteria", items: labels.slice(0, 10) },
+			{ type: "checklist", items: labels.slice(10, 20) },
+			{ type: "checklist", items: labels.slice(20, 30) },
+			{ type: "checklist", items: labels.slice(30, 40) },
+			{ type: "checklist", items: labels.slice(40, 50) },
+			{ type: "checklist", items: labels.slice(50, 60) },
+			{ type: "checklist", items: labels.slice(60, 70) },
+			{ type: "checklist", items: labels.slice(70, 80) },
+			{ type: "checklist", items: labels.slice(80, 90) },
+		] };
+		const content = fitBriefContent(oversize);
+		expect(new TextEncoder().encode(content).length).toBeLessThanOrEqual(ARTIFACT_CONTENT_MAX_BYTES);
+		assertNoEmpty(JSON.parse(content));
+		const small: HojaBrief = { kind: "brief", goal: "Goal.", blocks: [{ type: "note", text: "Hi." }] };
+		expect(fitBriefContent(small)).toBe(JSON.stringify(small));
+	});
+
+	it("retries once without the artifact when the server refuses it, and returns the retry's result", async () => {
+		const { client, requests } = scripted(artifactRefused, created);
+		const issue = await client.createIssue(RESOLVED, "Ship", "Body");
+		expect(issue).toEqual({ id: "i1", identifier: "TREBOL-1" });
+		expect(requests).toHaveLength(2);
+		expect(requests[0].variables.input.artifact).toBeDefined();
+		expect(requests[1].variables.input).not.toHaveProperty("artifact");
+		expect(requests[1].variables.input.description).toBe("Body");
+	});
+
+	it("retries without the artifact on an older server and stops sending artifacts for later calls", async () => {
+		const { client, requests } = scripted(oldServer, created, created);
+		await client.createIssue(RESOLVED, "First", "Body");
+		await client.createIssue(RESOLVED, "Second", "Body");
+		expect(requests).toHaveLength(3);
+		expect(requests[0].variables.input.artifact).toBeDefined();
+		expect(requests[1].variables.input).not.toHaveProperty("artifact");
+		expect(requests[2].variables.input).not.toHaveProperty("artifact");
+	});
+
+	it("does not retry an unrelated error, and surfaces it as before", async () => {
+		const { client, requests } = scripted({ errors: [{ message: "Name must be unique", extensions: { code: "BAD_USER_INPUT", field: "title" } }] });
+		const failure = await client.createIssue(RESOLVED, "Ship", "Body").catch((error) => error);
+		expect(failure).toBeInstanceOf(HojaRequestError);
+		expect(failure).not.toBeInstanceOf(HojaArtifactRefusal);
+		expect(failure.message).toBe("Hoja GraphQL request failed; no result accepted.");
+		expect(requests).toHaveLength(1);
+	});
+
+	it("reports the retry's own error when the retry fails too, and never retries a third time", async () => {
+		const { client, requests } = scripted(artifactRefused, { errors: [{ message: "boom" }] });
+		const failure = await client.createIssue(RESOLVED, "Ship", "Body").catch((error) => error);
+		expect(failure).toBeInstanceOf(HojaRequestError);
+		expect(failure).not.toBeInstanceOf(HojaArtifactRefusal);
+		expect(failure.message).toBe("Hoja GraphQL request failed; no result accepted.");
+		expect(requests).toHaveLength(2);
+		expect(requests[1].variables.input).not.toHaveProperty("artifact");
+	});
+
+	it("re-sends the artifact on every description rewrite, and retries without it on a refusal", async () => {
+		const { client, requests } = scripted({ data: { taskUpdate: { success: true } } }, artifactRefused, { data: { taskUpdate: { success: true } } });
+		await client.setDescription("i1", "Rewritten", buildTaskArtifact({ title: "Ship", questions: [{ text: "Q" }] }));
+		expect(requests[0].variables.input).toMatchObject({ description: "Rewritten", artifact: { kind: "component" } });
+		expect(requests[0].variables.input.artifact.content).toContain("Q");
+		await client.setDescription("i1", "Again", buildTaskArtifact({ title: "Ship" }));
+		expect(requests[2].variables.input).toEqual({ description: "Again" });
+	});
+
+	it("sends the completion artifact with a comment and retries the comment without it on refusal", async () => {
+		const ok = { data: { commentCreate: { success: true } } };
+		const { client, requests } = scripted(artifactRefused, ok, ok);
+		await client.comment("i1", "**Done.**", buildCompletionArtifact({ title: "Ship", questions: [] }));
+		expect(requests).toHaveLength(2);
+		expect(requests[0].variables.input).toMatchObject({ taskId: "i1", body: "**Done.**", artifact: { kind: "component" } });
+		expect(requests[1].variables.input).toEqual({ taskId: "i1", body: "**Done.**" });
+		await client.comment("i1", "**Done.** again");
+		expect(requests[2].variables.input).toEqual({ taskId: "i1", body: "**Done.** again" });
+	});
+
+	it("strips the server's artifact line from a leading description and a trailing comment, and nothing else", () => {
+		expect(stripArtifactLine(`${SERVER_LINE}\n\nHuman text`)).toBe("Human text");
+		expect(stripArtifactLine(`Human text\n\n${SERVER_LINE}`)).toBe("Human text");
+		expect(stripArtifactLine(SERVER_LINE)).toBe("");
+		expect(stripArtifactLine("[docs](https://example.test/a)\n\nHuman text")).toBe("[docs](https://example.test/a)\n\nHuman text");
+		expect(stripArtifactLine("Text that quotes [x](/workspace/artifacts/a) inline")).toBe("Text that quotes [x](/workspace/artifacts/a) inline");
+	});
+
+	it("reads a description back as equal when the server prepends its artifact line", () => {
+		const sent = "Human text\n\n## Acceptance criteria\n\n- [ ] Tests pass";
+		expect(commentDigest(`${SERVER_LINE}\n\n${sent}`)).toBe(commentDigest(sent));
+		const view: IssueView = { id: "i1", identifier: "TREBOL-1", title: "", description: `${SERVER_LINE}\n\n${sent}`, state: "Todo",
+			teamId: "t", projectId: "proj", assigneeId: "a", comments: [] };
+		expect(readbackMismatch(view, { bodyDigest: commentDigest(sent), projectId: "proj" })).toBeUndefined();
+		expect(readbackMismatch({ ...view, description: `${SERVER_LINE}\n\nother` }, { bodyDigest: commentDigest(sent) })).toBe("body_mismatch");
+	});
+
+	it("keeps the marker lookup working: the marker line is still in the description after the server line", () => {
+		const marker = taskMarker(SESSION, "1");
+		const description = `${SERVER_LINE}\n\nBody\n\n<!-- ${marker} -->`;
+		const view: IssueView = { id: "i1", identifier: "TREBOL-1", title: "", description, state: "Todo", teamId: "t", projectId: "p", assigneeId: "a", comments: [] };
+		expect(readbackMismatch(view, { marker })).toBeUndefined();
+		expect(description.includes(marker)).toBe(true);
+	});
+});
+
+group("lifecycle writes with a simulated server line (HOJ-1038)", () => {
+	const SERVER_LINE = "[Evidence](/workspace/artifacts/ev_2?v=3)";
+	/** A board that behaves like the server: a description write stores the artifact line first, a comment stores it last. */
+	function serverFake(issue: Record<string, any>) {
+		const calls = { descriptions: [] as { description: string; artifact: any }[], comments: [] as { body: string; artifact: any }[] };
+		const resolved = { teamId: "team", teamKey: "TREBOL", projectId: "proj", project: "Trebol", assigneeId: "me", assignee: "Luis",
+			states: { todo: "state-todo", "in progress": "state-active", done: "state-done" } };
+		const writer = {
+			async resolve() { return resolved as any; },
+			async readIssue() { return { ...issue, comments: [...issue.comments] } as IssueView; },
+			async createIssue() { throw new Error("not used"); },
+			async comment(_id: string, body: string, artifact?: any) {
+				calls.comments.push({ body, artifact });
+				issue.comments.push(`${body}\n\n${SERVER_LINE}`);
+			},
+			async setState(_r: unknown, _id: string, state: string) { issue.state = state; },
+			async setDescription(_id: string, description: string, artifact: any) {
+				calls.descriptions.push({ description, artifact });
+				issue.description = `${SERVER_LINE}\n\n${description}`;
+			},
+		};
+		return { writer, calls, issue };
+	}
+	const record = { taskId: "1", state: "linked", at: "t", issueId: "i1", identifier: "TREBOL-1", project: "Trebol", origin: "created", lifecycle: { scope: "owned" } } as any;
+	const sync = (writer: any, facts: any, rec = record) => syncTask({
+		writer, record: rec, facts, marker: taskMarker(SESSION, "1"), sessionKey: SESSION, project: "Trebol",
+		active: () => true, journal: () => {}, at: () => "t",
+	});
+
+	it("rewrites the checklist once with the artifact, then proves the read-back through the server line", async () => {
+		const server = serverFake({ id: "i1", identifier: "TREBOL-1", title: "Ship", description: "Human text", state: "Todo",
+			teamId: "team", projectId: "proj", assigneeId: "me", comments: [] });
+		const facts = taskFacts({ id: "1", subject: "Ship", status: "pending", description: "Human text", questions: [{ id: "q1", text: "Tests pass" }] });
+		const first = await sync(server.writer, facts);
+		expect(first.error).toBeUndefined();
+		expect(server.calls.descriptions).toHaveLength(1);
+		expect(server.calls.descriptions[0].description).toBe("Human text\n\n## Acceptance criteria\n\n- [ ] Tests pass");
+		expect(server.calls.descriptions[0].artifact).toMatchObject({ title: "Ship", kind: "component" });
+		expect(server.calls.descriptions[0].artifact.content).toContain("Tests pass");
+
+		// The stored text now starts with the server line. A second pass must see the same checklist and write nothing.
+		const second = await sync(server.writer, facts, first.record);
+		expect(second.error).toBeUndefined();
+		expect(second.writes).toBe(0);
+		expect(server.calls.descriptions).toHaveLength(1);
+	});
+
+	it("posts the completion once with its evidence artifact, and never again when the server line trails the body", async () => {
+		const server = serverFake({ id: "i1", identifier: "TREBOL-1", title: "Ship", description: "Human text\n\n## Acceptance criteria\n\n- [x] Tests pass", state: "Todo",
+			teamId: "team", projectId: "proj", assigneeId: "me", comments: [] });
+		const facts = taskFacts({ id: "1", subject: "Ship", status: "completed", description: "Human text",
+			questions: [{ id: "q1", text: "Tests pass", answer: "yes", evidence: "npm test" }] });
+		const first = await sync(server.writer, facts);
+		expect(first.error).toBeUndefined();
+		expect(server.calls.comments).toHaveLength(1);
+		expect(server.calls.comments[0].artifact).toMatchObject({ title: "Evidence: Ship", kind: "component" });
+		expect(server.calls.comments[0].artifact.content).toContain("`npm test`");
+		expect(server.issue.state).toBe("Done");
+
+		const again = await sync(server.writer, facts, first.record);
+		expect(again.error).toBeUndefined();
+		expect(server.calls.comments).toHaveLength(1);
+		expect(commentDigest(server.issue.comments[0])).toBe(commentDigest(server.calls.comments[0].body));
 	});
 });

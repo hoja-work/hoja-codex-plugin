@@ -1886,14 +1886,178 @@ var HojaRequestError = class extends Error {
     this.ambiguous = ambiguous;
   }
 };
+var HojaArtifactRefusal = class extends HojaRequestError {
+  reason;
+  constructor(reason) {
+    super(reason === "rejected" ? "Hoja refused the task artifact; retrying without it." : "Hoja does not accept task artifacts; sending without them.");
+    this.reason = reason;
+  }
+};
 var HojaProjectError = class extends Error {
 };
+var ARTIFACT_TITLE_MAX = 80;
+var ARTIFACT_CONTENT_MAX_BYTES = 24e3;
+var GOAL_MAX = 280;
+var TEXT_MAX = 4e3;
+var LABEL_MAX = 160;
+var TEXT_TITLE_MAX = 60;
+var CHECKLIST_PER_BLOCK = 10;
+var MAX_BLOCKS = 12;
+var COMPLETION_CHECKLIST_BLOCKS = 6;
+var EVIDENCE_REF_MAX = 500;
+var UNTITLED = "(untitled criterion)";
+var oneLine = (value, max) => {
+  const text3 = String(value ?? "").replace(/\s*\r?\n\s*/g, " ").replace(/\s+/g, " ").trim();
+  return text3.length > max ? `${text3.slice(0, max - 1)}\u2026` : text3;
+};
+function plainText(value) {
+  return String(value ?? "").replace(/\[([^\]\r\n]*)\]\([^)\r\n]*\)/g, "$1").replace(/[*`]/g, "").replace(/\s+/g, " ").trim();
+}
+var isAnswered = (question) => String(question.answer ?? "").trim().length > 0;
+var labelOf = (question) => oneLine(question.text, LABEL_MAX) || UNTITLED;
+var tailLine = (hidden) => `
+
+\u2026 and ${hidden} more characters`;
+function cutText(value, max) {
+  const text3 = value.replace(/\r\n?/g, "\n").trim();
+  if (text3.length <= max) return text3;
+  let hidden = text3.length;
+  let keep = 0;
+  for (let i = 0; i < 5; i += 1) {
+    keep = max - tailLine(hidden).length;
+    if (/[\uD800-\uDBFF]/.test(text3.charAt(keep - 1))) keep -= 1;
+    const next = text3.length - keep;
+    if (next === hidden) break;
+    hidden = next;
+  }
+  return text3.slice(0, keep) + tailLine(text3.length - keep);
+}
+function splitDescription(description) {
+  const raw = description.replace(/\r\n?/g, "\n").trim();
+  const paragraphBreak = raw.search(/\n\s*\n/);
+  const paragraph = paragraphBreak < 0 ? raw : raw.slice(0, paragraphBreak);
+  const sentence = /^[\s\S]*?[.!?](?=\s|$)/.exec(paragraph);
+  const head = sentence ? sentence[0] : paragraph;
+  return { head, rest: raw.slice(head.length).trim() };
+}
+function checklistBlocks(items, budget, leftOutNote) {
+  const chunks = [];
+  for (let i = 0; i < items.length; i += CHECKLIST_PER_BLOCK) chunks.push(items.slice(i, i + CHECKLIST_PER_BLOCK));
+  const overflow = chunks.length > budget;
+  const shown = overflow ? chunks.slice(0, Math.max(0, budget - 1)) : chunks;
+  const blocks = shown.map((chunk, index) => ({
+    type: "checklist",
+    ...index === 0 ? { title: "Acceptance criteria" } : {},
+    items: chunk
+  }));
+  if (overflow) blocks.push({ type: "note", tone: "info", text: leftOutNote(items.length - shown.length * CHECKLIST_PER_BLOCK) });
+  return blocks;
+}
+var bodyOf = (text3) => text3.slice(0, tailMatchIndex(text3));
+function tailMatchIndex(text3) {
+  const match = /\n\n… and \d+ more characters$/.exec(text3);
+  return match ? match.index : text3.length;
+}
+function halveText(text3) {
+  const body = bodyOf(text3);
+  const previouslyHidden = Number(/\d+/.exec(text3.slice(body.length))?.[0] ?? 0);
+  const keep = Math.floor(body.length / 2);
+  return `${body.slice(0, keep)}${tailLine(previouslyHidden + body.length - keep)}`;
+}
+function fitBriefContent(brief) {
+  const work = JSON.parse(JSON.stringify(brief));
+  const bytes = (value) => new TextEncoder().encode(value).length;
+  let content = JSON.stringify(work);
+  while (bytes(content) > ARTIFACT_CONTENT_MAX_BYTES) {
+    const texts = work.blocks.flatMap((block) => block.type === "text" ? [block] : []).filter((block) => bodyOf(block.text).length > 0).sort((a, b) => b.text.length - a.text.length);
+    if (texts.length) {
+      texts[0].text = halveText(texts[0].text);
+    } else {
+      const items = work.blocks.flatMap((block) => block.type === "checklist" ? block.items : []);
+      const widest = items.reduce((best, item) => !best || item.label.length > best.label.length ? item : best, void 0);
+      if (!widest || widest.label.length <= 20) break;
+      widest.label = `${widest.label.slice(0, Math.max(20, Math.floor(widest.label.length / 2)) - 1)}\u2026`;
+    }
+    content = JSON.stringify(work);
+  }
+  return content;
+}
+function artifactOf(title, brief) {
+  return { title, kind: "component", content: fitBriefContent(brief) };
+}
+function buildTaskArtifact(brief) {
+  const title = oneLine(brief.title, ARTIFACT_TITLE_MAX) || "Task";
+  const { head, rest } = splitDescription(String(brief.description ?? ""));
+  const blocks = [];
+  const parent = oneLine(brief.parentIdentifier ?? "", 64);
+  if (parent) blocks.push({ type: "facts", items: [{ label: "Sub-task of", value: parent }] });
+  if (rest) blocks.push({ type: "text", text: cutText(rest, TEXT_MAX) });
+  const questions = brief.questions ?? [];
+  blocks.push(...checklistBlocks(
+    questions.map((question) => ({ label: labelOf(question), done: isAnswered(question) })),
+    MAX_BLOCKS - blocks.length,
+    (count2) => `and ${count2} more acceptance criteria`
+  ));
+  if (!blocks.length) blocks.push({ type: "note", tone: "info", text: "No acceptance criteria yet." });
+  const goal = oneLine(plainText(head), GOAL_MAX) || oneLine(brief.title, GOAL_MAX) || "Task";
+  return artifactOf(title, { kind: "brief", goal, blocks });
+}
+function buildCompletionArtifact(input2) {
+  const title = oneLine(`Evidence: ${input2.title || "task"}`, ARTIFACT_TITLE_MAX);
+  const questions = input2.questions;
+  const answered = questions.flatMap((question, index) => isAnswered(question) ? [{ question, number: index + 1 }] : []);
+  const goal = questions.length ? `${answered.length} of ${questions.length} acceptance criteria answered.` : "No acceptance criteria.";
+  const blocks = checklistBlocks(
+    questions.map((question) => ({ label: labelOf(question), done: isAnswered(question) })),
+    COMPLETION_CHECKLIST_BLOCKS,
+    (count2) => `and ${count2} more acceptance criteria`
+  );
+  const room = MAX_BLOCKS - blocks.length;
+  const shownCount = answered.length > room ? room - 1 : answered.length;
+  for (const { question, number } of answered.slice(0, shownCount)) {
+    const prefix = `${number}. `;
+    blocks.push({
+      type: "text",
+      title: prefix + (oneLine(question.text, TEXT_TITLE_MAX - prefix.length) || UNTITLED),
+      text: answerText(question)
+    });
+  }
+  if (answered.length > shownCount) blocks.push({ type: "note", tone: "info", text: `and ${answered.length - shownCount} more answers` });
+  if (!blocks.length) blocks.push({ type: "note", tone: "info", text: "No acceptance criteria." });
+  return artifactOf(title, { kind: "brief", goal, blocks });
+}
+function answerText(question) {
+  const answer = String(question.answer ?? "").replace(/\r\n?/g, "\n").trim();
+  const refs = String(question.evidence ?? "").split(";").map((ref) => oneLine(ref.replace(/`/g, "'"), EVIDENCE_REF_MAX)).filter(Boolean).map((ref) => `\`${ref}\``).join(" ");
+  return cutText(refs ? `${answer}
+
+${refs}` : answer, TEXT_MAX);
+}
+var ARTIFACT_LINK = String.raw`\[[^\]\r\n]{0,200}\]\(/workspace/artifacts/[A-Za-z0-9_-]{1,64}(?:\?v=\d+)?\)`;
+var LEADING_ARTIFACT_LINE = new RegExp(`^${ARTIFACT_LINK}(?:\\r?\\n\\r?\\n|\\s*$)`);
+var TRAILING_ARTIFACT_LINE = new RegExp(`\\r?\\n\\r?\\n${ARTIFACT_LINK}\\s*$`);
+function stripArtifactLine(text3) {
+  const value = String(text3 ?? "");
+  return value.replace(LEADING_ARTIFACT_LINE, "").replace(TRAILING_ARTIFACT_LINE, "");
+}
+var ARTIFACT_INPUT_TYPES = /\b(TaskCreateInput|TaskUpdateInput|CommentCreateInput)\b/;
+function artifactRefusalOf(errors) {
+  for (const error of errors) {
+    if (!error || typeof error !== "object") continue;
+    const { message, extensions } = error;
+    if (extensions?.code === "BAD_USER_INPUT" && extensions.field === "artifact") return "rejected";
+    if (typeof message === "string" && /\bartifact\b/i.test(message) && ARTIFACT_INPUT_TYPES.test(message)) return "unsupported";
+  }
+  return void 0;
+}
 var HojaClient = class {
   catalog;
   url;
   token;
   fetchImpl;
   timeoutMs;
+  /** Set when the server does not know the `artifact` field at all. Artifacts then stop for this client instance. */
+  artifactsUnsupported = false;
   constructor(options = {}) {
     this.url = options.url ?? resolveHojaUrl(process.env);
     this.token = options.token ?? resolveHojaToken(process.env);
@@ -1929,6 +2093,8 @@ var HojaClient = class {
         if (res.status !== 200) throw new HojaRequestError(`Hoja HTTP ${Number(res.status)}`, true);
         const body = await res.text();
         const parsed = JSON.parse(body);
+        const refusal = parsed.errors?.length ? artifactRefusalOf(parsed.errors) : void 0;
+        if (refusal) throw new HojaArtifactRefusal(refusal);
         if (parsed.errors?.length && !parsed.data) throw new HojaRequestError("Hoja GraphQL request failed; no result accepted.");
         if (parsed.errors?.length) throw new HojaRequestError("Hoja GraphQL returned errors with data; outcome unknown.", true);
         if (!parsed.data || typeof parsed.data !== "object") throw new HojaRequestError("Hoja returned no valid data.", true);
@@ -1989,20 +2155,35 @@ var HojaClient = class {
     if (!id) throw new Error(`team ${r.teamKey} has no state "${name}"`);
     return id;
   }
+  /** Sends a write with its artifact. If the server refuses only the artifact, the same write is retried once without
+   *  it (nothing was written by the refused attempt). An older server that does not know the field turns artifacts
+   *  off for this client. Any other error propagates unchanged, and the retry's own error is never replaced. */
+  async withArtifact(artifact, send2) {
+    if (!artifact || this.artifactsUnsupported) return send2(void 0);
+    try {
+      return await send2(artifact);
+    } catch (error) {
+      if (!(error instanceof HojaArtifactRefusal)) throw error;
+      if (error.reason === "unsupported") this.artifactsUnsupported = true;
+      return send2(void 0);
+    }
+  }
   async createIssue(r, title, description, state = "In Progress", options = {}) {
-    const d = await this.gql(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
-      input: {
-        title: title.slice(0, 250),
-        description,
-        teamId: r.teamId,
-        projectId: r.projectId,
-        assigneeId: r.assigneeId,
-        stateId: this.stateId(r, state),
-        // Only send a parent that an existing issue provided; a caller can never guess an id.
-        ...options.parentId ? { parentId: options.parentId } : {},
-        ...Number.isInteger(options.priority) && options.priority >= 0 && options.priority <= 4 ? { priority: options.priority } : {}
-      }
-    });
+    const artifact = buildTaskArtifact(options.brief ? { title, ...options.brief } : { title, description });
+    const base = {
+      title: title.slice(0, 250),
+      description,
+      teamId: r.teamId,
+      projectId: r.projectId,
+      assigneeId: r.assigneeId,
+      stateId: this.stateId(r, state),
+      // Only send a parent that an existing issue provided; a caller can never guess an id.
+      ...options.parentId ? { parentId: options.parentId } : {},
+      ...Number.isInteger(options.priority) && options.priority >= 0 && options.priority <= 4 ? { priority: options.priority } : {}
+    };
+    const d = await this.withArtifact(artifact, (sent) => this.gql(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
+      input: sent ? { ...base, artifact: sent } : base
+    }));
     if (!d.taskCreate?.success || !d.taskCreate.task) throw new Error("Hoja taskCreate did not succeed");
     return d.taskCreate.task;
   }
@@ -2049,20 +2230,29 @@ var HojaClient = class {
     const d = await this.gql(`query($filter: TaskFilter) { tasks(first: 20, filter: $filter) { nodes { id identifier description } } }`, { filter });
     return (d.tasks?.nodes ?? []).map((n) => ({ id: n.id, identifier: n.identifier, description: n.description ?? "" }));
   }
-  async comment(issueId, body) {
-    const d = await this.gql(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { taskId: issueId, body: body.slice(0, 2e4) } });
+  /** Posts a comment. An `artifact` is appended by the server after the body; the body itself is sent unchanged. */
+  async comment(issueId, body, artifact) {
+    const input2 = { taskId: issueId, body: body.slice(0, 2e4) };
+    const d = await this.withArtifact(artifact, (sent) => this.gql(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, {
+      input: sent ? { ...input2, artifact: sent } : input2
+    }));
     if (!d.commentCreate?.success) throw new Error("Hoja commentCreate did not succeed");
   }
-  async updateIssue(issueId, input2) {
-    const d = await this.gql(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, { id: issueId, input: input2 });
+  async updateIssue(issueId, input2, artifact) {
+    const d = await this.withArtifact(artifact, (sent) => this.gql(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, {
+      id: issueId,
+      input: sent ? { ...input2, artifact: sent } : input2
+    }));
     if (!d.taskUpdate?.success) throw new Error("Hoja taskUpdate did not succeed");
   }
   async setState(r, issueId, state) {
     await this.updateIssue(issueId, { stateId: this.stateId(r, state) });
   }
-  /** Writes the whole description. Callers merge the managed block themselves, so human text is never dropped. */
-  async setDescription(issueId, description) {
-    await this.updateIssue(issueId, { description });
+  /** Writes the whole description. Callers merge the managed block themselves, so human text is never dropped.
+   *  The server drops the artifact line on a description-only update, so the artifact is sent again with every
+   *  rewrite, rebuilt from the current task. */
+  async setDescription(issueId, description, artifact) {
+    await this.updateIssue(issueId, { description }, artifact);
   }
 };
 
@@ -2150,6 +2340,17 @@ var CRITERIA_HEADING = "## Acceptance criteria";
 var MANAGED_START = "<!-- hoja-managed:start -->";
 var MANAGED_END = "<!-- hoja-managed:end -->";
 var DONE_STATE = "Done";
+function taskArtifact(facts, parentIdentifier) {
+  return buildTaskArtifact({
+    title: facts.subject,
+    ...facts.description ? { description: facts.description } : {},
+    questions: facts.questions,
+    ...parentIdentifier ? { parentIdentifier } : {}
+  });
+}
+function completionArtifact(facts) {
+  return buildCompletionArtifact({ title: facts.subject, questions: facts.questions });
+}
 function lifecycleWriterOf(writer) {
   const candidate = writer;
   const methods = ["resolve", "readIssue", "createIssue", "comment", "setState", "setDescription"];
@@ -2183,7 +2384,7 @@ function acceptedCompletion(facts) {
 }
 function managedSection(facts) {
   if (!facts.questions.length) return "";
-  return [CRITERIA_HEADING, "", ...facts.questions.map((question) => `- [${question.answer ? "x" : " "}] ${oneLine(question.text) || question.id}`)].join("\n");
+  return [CRITERIA_HEADING, "", ...facts.questions.map((question) => `- [${question.answer ? "x" : " "}] ${oneLine2(question.text) || question.id}`)].join("\n");
 }
 var CHECKLIST_ITEM = /^\s*[-*] \[[ xX]\] /;
 function managedRange(text3) {
@@ -2236,7 +2437,7 @@ function hasMarkerLine(text3, label, marker) {
   return String(text3 ?? "").split(/\r?\n/).some((line) => wanted.has(line.trim()));
 }
 var hiddenMarker = (marker) => `<!-- ${marker} -->`;
-var oneLine = (value) => value.replace(/\s*\r?\n\s*/g, " ").trim();
+var oneLine2 = (value) => value.replace(/\s*\r?\n\s*/g, " ").trim();
 var hasLinkMarker = (description, marker) => hasMarkerLine(description, "Link marker", marker);
 var hasAnswerMarker = (comment, marker) => hasMarkerLine(comment, "Answer marker", marker);
 function answerRevision(facts) {
@@ -2254,7 +2455,7 @@ function answerMarker(sessionKey, taskId, revision) {
   return `hoja-answer:${session}:${task}:${revision}`;
 }
 function evidenceText(evidence) {
-  const refs = evidence.split(";").map((ref) => oneLine(ref)).filter(Boolean);
+  const refs = evidence.split(";").map((ref) => oneLine2(ref)).filter(Boolean);
   return refs.map((ref) => ref.includes("`") ? ref : `\`${ref}\``).join(", ");
 }
 function completionComment(facts) {
@@ -2263,7 +2464,7 @@ function completionComment(facts) {
   facts.questions.forEach((question, index) => {
     const bullet = `${index + 1}. `;
     const indent = " ".repeat(bullet.length);
-    lines.push("", `${bullet}**${oneLine(question.text) || question.id}**`, "");
+    lines.push("", `${bullet}**${oneLine2(question.text) || question.id}**`, "");
     const answer = (question.answer ?? "(unanswered)").trim().split(/\r?\n/).map((line) => line.trimEnd());
     for (const line of answer) lines.push(line ? `${indent}${line}` : "");
     if (question.evidence) lines.push("", `${indent}Evidence: ${evidenceText(question.evidence)}`);
@@ -2271,7 +2472,7 @@ function completionComment(facts) {
   return lines.join("\n");
 }
 function commentDigest(body) {
-  const canonical = String(body ?? "").replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
+  const canonical = stripArtifactLine(String(body ?? "")).replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
   let hash = 2166136261;
   for (const char of canonical) {
     hash ^= char.codePointAt(0) ?? 0;
@@ -2332,7 +2533,10 @@ async function syncTask(args) {
     if (!active()) return { record: record2, stopped: true, writes };
     let child;
     try {
-      child = await writer.createIssue(resolved, facts.subject, subissueDescription(facts), stateFor(facts), { parentId: view.id });
+      child = await writer.createIssue(resolved, facts.subject, subissueDescription(facts), stateFor(facts), {
+        parentId: view.id,
+        brief: { ...facts.description ? { description: facts.description } : {}, questions: facts.questions, parentIdentifier: view.identifier }
+      });
     } catch (failure) {
       if (failure instanceof HojaRequestError && failure.ambiguous) {
         error = "subissue_ambiguous";
@@ -2369,11 +2573,12 @@ async function syncTask(args) {
   if (!owned) return fail3("shared_unowned");
   const section = managedSection(facts);
   let changed = false;
-  const desired = mergeManagedDescription(view.description, section, args.marker);
-  if (desired !== view.description) {
+  const liveText = stripArtifactLine(view.description);
+  const desired = mergeManagedDescription(liveText, section, args.marker);
+  if (desired !== liveText) {
     if (!active()) return { record: record2, stopped: true, writes };
     try {
-      await writer.setDescription(view.id, desired);
+      await writer.setDescription(view.id, desired, taskArtifact(facts, record2.parentIdentifier));
     } catch (failure) {
       return fail3(failure instanceof HojaRequestError && failure.ambiguous ? "description_ambiguous" : "description_failed");
     }
@@ -2385,7 +2590,7 @@ async function syncTask(args) {
     } catch {
       return fail3("description_unverified");
     }
-    if (check.description !== desired || !check.description.includes(section)) return fail3("description_unverified");
+    if (stripArtifactLine(check.description) !== desired || !check.description.includes(section)) return fail3("description_unverified");
     view = check;
     changed = true;
   }
@@ -2451,7 +2656,7 @@ async function syncTask(args) {
     save({ ...lifecycle, comment: "pending", commentMarker, commentDigest: digest });
     if (!active()) return { record: record2, stopped: true, writes };
     try {
-      await writer.comment(view.id, body);
+      await writer.comment(view.id, body, completionArtifact(facts));
     } catch (failure) {
       if (failure instanceof HojaRequestError && failure.ambiguous) {
         error = "comment_ambiguous";
@@ -2924,7 +3129,13 @@ async function publishBatch(params, batch, context2) {
     try {
       created = await writer.createIssue(resolved, title, description, state, {
         ...parentIssueId ? { parentId: parentIssueId } : {},
-        ...candidate.priority !== void 0 ? { priority: candidate.priority } : {}
+        ...candidate.priority !== void 0 ? { priority: candidate.priority } : {},
+        // The brief uses the task's own text and its questions; the description sent is unchanged.
+        brief: {
+          ...candidate.description?.trim() ? { description: candidate.description } : {},
+          questions: candidate.facts.questions,
+          ...parent?.identifier ? { parentIdentifier: parent.identifier } : {}
+        }
       });
     } catch (error) {
       if (error instanceof HojaRequestError && error.ambiguous)
@@ -7987,7 +8198,7 @@ function fitTrace(trace, limit = 8 * 1024 * 1024) {
 }
 
 // src/trace/collect.ts
-var PLUGIN_VERSION = "0.9.3";
+var PLUGIN_VERSION = "0.9.4";
 var HOJA_TASK_ENTRY2 = "hoja-task-link";
 var TASK_STATE_ENTRY = "pi-swarm-task-state";
 function hojaLinks(entries) {

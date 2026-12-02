@@ -39,6 +39,9 @@ function credentialValue(names, env = process.env) {
   }
   return void 0;
 }
+var ARTIFACT_LINK = String.raw`\[[^\]\r\n]{0,200}\]\(/workspace/artifacts/[A-Za-z0-9_-]{1,64}(?:\?v=\d+)?\)`;
+var LEADING_ARTIFACT_LINE = new RegExp(`^${ARTIFACT_LINK}(?:\\r?\\n\\r?\\n|\\s*$)`);
+var TRAILING_ARTIFACT_LINE = new RegExp(`\\r?\\n\\r?\\n${ARTIFACT_LINK}\\s*$`);
 
 // src/env.ts
 import { homedir } from "node:os";
