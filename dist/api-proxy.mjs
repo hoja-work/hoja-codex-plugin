@@ -35,6 +35,28 @@ function credentialValue(names, env = process.env) {
   }
   return void 0;
 }
+var PAGE_STYLE = [
+  ":root { color-scheme: light dark; }",
+  "html, body { margin: 0; padding: 0; background: transparent; color: inherit; }",
+  'body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; padding: 12px 14px; max-width: 100%; overflow-x: hidden; overflow-wrap: anywhere; }',
+  "h1 { font-size: 17px; line-height: 1.3; font-weight: 650; margin: 0 0 6px; }",
+  "h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; margin: 14px 0 6px; }",
+  "p { margin: 0 0 8px; }",
+  ".meta, .more, .summary { font-size: 13px; opacity: 0.75; margin: 0 0 8px; }",
+  ".card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; padding: 10px 12px; }",
+  "ul, ol { margin: 0; padding: 0; list-style: none; }",
+  ".checklist li { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; }",
+  ".checklist .mark { flex: none; min-width: 1em; text-align: center; }",
+  ".checklist .open { opacity: 0.8; }",
+  "ol.answers { list-style: decimal; padding-left: 1.4em; }",
+  "ol.answers li { margin: 0 0 12px; }",
+  ".answer { margin-top: 2px; }",
+  ".evidence { font-size: 13px; opacity: 0.8; margin-top: 4px; }",
+  "code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 4px; padding: 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; }"
+].join("\n");
+var ARTIFACT_LINK = String.raw`\[[^\]\r\n]{0,200}\]\(/workspace/artifacts/[A-Za-z0-9_-]{1,64}(?:\?v=\d+)?\)`;
+var LEADING_ARTIFACT_LINE = new RegExp(`^${ARTIFACT_LINK}(?:\\r?\\n\\r?\\n|\\s*$)`);
+var TRAILING_ARTIFACT_LINE = new RegExp(`\\r?\\n\\r?\\n${ARTIFACT_LINK}\\s*$`);
 
 // src/env.ts
 import { homedir } from "node:os";

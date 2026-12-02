@@ -54,8 +54,8 @@ class FakeHoja {
 	async findIssueByMarker() { return undefined; }
 	async findIssueByIdentifier() { return undefined; }
 	async setState(_r: unknown, _id: string, state: string) { this.states.push(state); }
-	async setDescription(_id: string, description: string) { this.description = description; }
-	async comment(_id: string, body: string) { this.comments.push(body); }
+	async setDescription(_id: string, description: string, _artifact: unknown) { this.description = description; }
+	async comment(_id: string, body: string, _artifact?: unknown) { this.comments.push(body); }
 	invalidateCatalog() {}
 }
 

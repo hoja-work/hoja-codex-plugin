@@ -1868,14 +1868,125 @@ var HojaRequestError = class extends Error {
     this.ambiguous = ambiguous;
   }
 };
+var HojaArtifactRefusal = class extends HojaRequestError {
+  reason;
+  constructor(reason) {
+    super(reason === "rejected" ? "Hoja refused the task artifact; retrying without it." : "Hoja does not accept task artifacts; sending without them.");
+    this.reason = reason;
+  }
+};
 var HojaProjectError = class extends Error {
 };
+var ARTIFACT_TITLE_MAX = 120;
+var DESCRIPTION_MAX_CHARS = 4e3;
+var QUESTION_MAX_CHARS = 300;
+var MAX_QUESTIONS = 40;
+var ANSWER_MAX_CHARS = 1500;
+var EVIDENCE_MAX_CHARS = 500;
+var MAX_ANSWERED_ITEMS = 40;
+function escapeHtml(value) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}
+var oneLine = (value, max) => {
+  const text3 = String(value ?? "").replace(/\s*\r?\n\s*/g, " ").replace(/\s+/g, " ").trim();
+  return text3.length > max ? `${text3.slice(0, max - 1)}\u2026` : text3;
+};
+var clip = (value, max) => value.length > max ? { text: value.slice(0, max), hidden: value.length - max } : { text: value, hidden: 0 };
+function paragraphsHtml(text3, max) {
+  const { text: shown, hidden } = clip(String(text3 ?? "").replace(/\r\n?/g, "\n").trim(), max);
+  const body = shown.split(/\n{2,}/).map((paragraph) => paragraph.trim()).filter(Boolean).map((paragraph) => `<p>${escapeHtml(paragraph).replace(/\n/g, "<br>")}</p>`).join("");
+  return hidden ? `${body}<p class="more">and ${hidden} more characters</p>` : body;
+}
+function evidenceHtml(evidence) {
+  const refs = evidence.split(";").map((ref) => oneLine(ref, EVIDENCE_MAX_CHARS)).filter(Boolean);
+  return refs.map((ref) => `<code>${escapeHtml(ref)}</code>`).join(" ");
+}
+var PAGE_STYLE = [
+  ":root { color-scheme: light dark; }",
+  "html, body { margin: 0; padding: 0; background: transparent; color: inherit; }",
+  'body { font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif; padding: 12px 14px; max-width: 100%; overflow-x: hidden; overflow-wrap: anywhere; }',
+  "h1 { font-size: 17px; line-height: 1.3; font-weight: 650; margin: 0 0 6px; }",
+  "h2 { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.75; margin: 14px 0 6px; }",
+  "p { margin: 0 0 8px; }",
+  ".meta, .more, .summary { font-size: 13px; opacity: 0.75; margin: 0 0 8px; }",
+  ".card { border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 8px; padding: 10px 12px; }",
+  "ul, ol { margin: 0; padding: 0; list-style: none; }",
+  ".checklist li { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; }",
+  ".checklist .mark { flex: none; min-width: 1em; text-align: center; }",
+  ".checklist .open { opacity: 0.8; }",
+  "ol.answers { list-style: decimal; padding-left: 1.4em; }",
+  "ol.answers li { margin: 0 0 12px; }",
+  ".answer { margin-top: 2px; }",
+  ".evidence { font-size: 13px; opacity: 0.8; margin-top: 4px; }",
+  "code { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border: 1px solid color-mix(in srgb, currentColor 20%, transparent); border-radius: 4px; padding: 0 4px; white-space: pre-wrap; overflow-wrap: anywhere; }"
+].join("\n");
+function pageHtml(title, body) {
+  return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>${escapeHtml(title)}</title><style>${PAGE_STYLE}</style></head><body>${body}</body></html>`;
+}
+function checklistHtml(questions) {
+  const shown = questions.slice(0, MAX_QUESTIONS);
+  const items = shown.map((question) => {
+    const done = !!String(question.answer ?? "").trim();
+    const label = oneLine(question.text, QUESTION_MAX_CHARS) || "(untitled criterion)";
+    return `<li class="${done ? "done" : "open"}"><span class="mark" aria-hidden="true">${done ? "&#10003;" : "&#9675;"}</span><span>${escapeHtml(label)}</span></li>`;
+  }).join("");
+  const hidden = questions.length - shown.length;
+  return `<ul class="checklist">${items}</ul>${hidden > 0 ? `<p class="more">and ${hidden} more</p>` : ""}`;
+}
+function buildTaskArtifact(brief) {
+  const title = oneLine(brief.title, ARTIFACT_TITLE_MAX) || "Task";
+  const parts2 = [`<h1>${escapeHtml(title)}</h1>`];
+  if (brief.parentIdentifier) parts2.push(`<p class="meta">Sub-task of ${escapeHtml(oneLine(brief.parentIdentifier, 64))}</p>`);
+  if (String(brief.description ?? "").trim()) parts2.push(`<div class="card">${paragraphsHtml(String(brief.description), DESCRIPTION_MAX_CHARS)}</div>`);
+  const questions = brief.questions ?? [];
+  if (questions.length) {
+    const answered = questions.filter((question) => String(question.answer ?? "").trim()).length;
+    parts2.push(`<h2>Acceptance criteria (${answered} of ${questions.length} answered)</h2>${checklistHtml(questions)}`);
+  }
+  return { title, kind: "html", content: pageHtml(title, parts2.join("")) };
+}
+function buildCompletionArtifact(input2) {
+  const title = oneLine(`Evidence: ${input2.title || "task"}`, ARTIFACT_TITLE_MAX);
+  const questions = input2.questions;
+  const answered = questions.filter((question) => String(question.answer ?? "").trim()).length;
+  const summary2 = questions.length ? `${answered} of ${questions.length} acceptance criteria answered.` : "No acceptance criteria.";
+  const shown = questions.slice(0, MAX_ANSWERED_ITEMS);
+  const items = shown.map((question) => {
+    const answer = clip(String(question.answer ?? "").replace(/\r\n?/g, "\n").trim(), ANSWER_MAX_CHARS);
+    const answerHtml = answer.text ? `<div class="answer">${escapeHtml(answer.text).replace(/\n/g, "<br>")}${answer.hidden ? `<div class="more">and ${answer.hidden} more characters</div>` : ""}</div>` : `<div class="answer"><em>(unanswered)</em></div>`;
+    const evidence = String(question.evidence ?? "").trim();
+    const evidenceHtmlText = evidence ? `<div class="evidence">Evidence: ${evidenceHtml(evidence)}</div>` : "";
+    return `<li><strong>${escapeHtml(oneLine(question.text, QUESTION_MAX_CHARS) || "(untitled criterion)")}</strong>${answerHtml}${evidenceHtmlText}</li>`;
+  }).join("");
+  const hidden = questions.length - shown.length;
+  const body = `<h1>${escapeHtml(title)}</h1><p class="summary">${escapeHtml(summary2)}</p>` + (items ? `<ol class="answers">${items}</ol>` : "") + (hidden > 0 ? `<p class="more">and ${hidden} more</p>` : "");
+  return { title, kind: "html", content: pageHtml(title, body) };
+}
+var ARTIFACT_LINK = String.raw`\[[^\]\r\n]{0,200}\]\(/workspace/artifacts/[A-Za-z0-9_-]{1,64}(?:\?v=\d+)?\)`;
+var LEADING_ARTIFACT_LINE = new RegExp(`^${ARTIFACT_LINK}(?:\\r?\\n\\r?\\n|\\s*$)`);
+var TRAILING_ARTIFACT_LINE = new RegExp(`\\r?\\n\\r?\\n${ARTIFACT_LINK}\\s*$`);
+function stripArtifactLine(text3) {
+  const value = String(text3 ?? "");
+  return value.replace(LEADING_ARTIFACT_LINE, "").replace(TRAILING_ARTIFACT_LINE, "");
+}
+var ARTIFACT_INPUT_TYPES = /\b(TaskCreateInput|TaskUpdateInput|CommentCreateInput)\b/;
+function artifactRefusalOf(errors) {
+  for (const error of errors) {
+    if (!error || typeof error !== "object") continue;
+    const { message, extensions } = error;
+    if (extensions?.code === "BAD_USER_INPUT" && extensions.field === "artifact") return "rejected";
+    if (typeof message === "string" && /\bartifact\b/i.test(message) && ARTIFACT_INPUT_TYPES.test(message)) return "unsupported";
+  }
+  return void 0;
+}
 var HojaClient = class {
   catalog;
   url;
   token;
   fetchImpl;
   timeoutMs;
+  /** Set when the server does not know the `artifact` field at all. Artifacts then stop for this client instance. */
+  artifactsUnsupported = false;
   constructor(options = {}) {
     this.url = options.url ?? resolveHojaUrl(process.env);
     this.token = options.token ?? resolveHojaToken(process.env);
@@ -1911,6 +2022,8 @@ var HojaClient = class {
         if (res.status !== 200) throw new HojaRequestError(`Hoja HTTP ${Number(res.status)}`, true);
         const body = await res.text();
         const parsed = JSON.parse(body);
+        const refusal = parsed.errors?.length ? artifactRefusalOf(parsed.errors) : void 0;
+        if (refusal) throw new HojaArtifactRefusal(refusal);
         if (parsed.errors?.length && !parsed.data) throw new HojaRequestError("Hoja GraphQL request failed; no result accepted.");
         if (parsed.errors?.length) throw new HojaRequestError("Hoja GraphQL returned errors with data; outcome unknown.", true);
         if (!parsed.data || typeof parsed.data !== "object") throw new HojaRequestError("Hoja returned no valid data.", true);
@@ -1971,20 +2084,35 @@ var HojaClient = class {
     if (!id) throw new Error(`team ${r.teamKey} has no state "${name}"`);
     return id;
   }
+  /** Sends a write with its artifact. If the server refuses only the artifact, the same write is retried once without
+   *  it (nothing was written by the refused attempt). An older server that does not know the field turns artifacts
+   *  off for this client. Any other error propagates unchanged, and the retry's own error is never replaced. */
+  async withArtifact(artifact, send) {
+    if (!artifact || this.artifactsUnsupported) return send(void 0);
+    try {
+      return await send(artifact);
+    } catch (error) {
+      if (!(error instanceof HojaArtifactRefusal)) throw error;
+      if (error.reason === "unsupported") this.artifactsUnsupported = true;
+      return send(void 0);
+    }
+  }
   async createIssue(r, title, description, state = "In Progress", options = {}) {
-    const d = await this.gql(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
-      input: {
-        title: title.slice(0, 250),
-        description,
-        teamId: r.teamId,
-        projectId: r.projectId,
-        assigneeId: r.assigneeId,
-        stateId: this.stateId(r, state),
-        // Only send a parent that an existing issue provided; a caller can never guess an id.
-        ...options.parentId ? { parentId: options.parentId } : {},
-        ...Number.isInteger(options.priority) && options.priority >= 0 && options.priority <= 4 ? { priority: options.priority } : {}
-      }
-    });
+    const artifact = buildTaskArtifact(options.brief ? { title, ...options.brief } : { title, description });
+    const base = {
+      title: title.slice(0, 250),
+      description,
+      teamId: r.teamId,
+      projectId: r.projectId,
+      assigneeId: r.assigneeId,
+      stateId: this.stateId(r, state),
+      // Only send a parent that an existing issue provided; a caller can never guess an id.
+      ...options.parentId ? { parentId: options.parentId } : {},
+      ...Number.isInteger(options.priority) && options.priority >= 0 && options.priority <= 4 ? { priority: options.priority } : {}
+    };
+    const d = await this.withArtifact(artifact, (sent) => this.gql(`mutation($input: TaskCreateInput!) { taskCreate(input: $input) { success task { id identifier } } }`, {
+      input: sent ? { ...base, artifact: sent } : base
+    }));
     if (!d.taskCreate?.success || !d.taskCreate.task) throw new Error("Hoja taskCreate did not succeed");
     return d.taskCreate.task;
   }
@@ -2031,20 +2159,29 @@ var HojaClient = class {
     const d = await this.gql(`query($filter: TaskFilter) { tasks(first: 20, filter: $filter) { nodes { id identifier description } } }`, { filter });
     return (d.tasks?.nodes ?? []).map((n) => ({ id: n.id, identifier: n.identifier, description: n.description ?? "" }));
   }
-  async comment(issueId, body) {
-    const d = await this.gql(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, { input: { taskId: issueId, body: body.slice(0, 2e4) } });
+  /** Posts a comment. An `artifact` is appended by the server after the body; the body itself is sent unchanged. */
+  async comment(issueId, body, artifact) {
+    const input2 = { taskId: issueId, body: body.slice(0, 2e4) };
+    const d = await this.withArtifact(artifact, (sent) => this.gql(`mutation($input: CommentCreateInput!) { commentCreate(input: $input) { success } }`, {
+      input: sent ? { ...input2, artifact: sent } : input2
+    }));
     if (!d.commentCreate?.success) throw new Error("Hoja commentCreate did not succeed");
   }
-  async updateIssue(issueId, input2) {
-    const d = await this.gql(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, { id: issueId, input: input2 });
+  async updateIssue(issueId, input2, artifact) {
+    const d = await this.withArtifact(artifact, (sent) => this.gql(`mutation($id: String!, $input: TaskUpdateInput!) { taskUpdate(id: $id, input: $input) { success } }`, {
+      id: issueId,
+      input: sent ? { ...input2, artifact: sent } : input2
+    }));
     if (!d.taskUpdate?.success) throw new Error("Hoja taskUpdate did not succeed");
   }
   async setState(r, issueId, state) {
     await this.updateIssue(issueId, { stateId: this.stateId(r, state) });
   }
-  /** Writes the whole description. Callers merge the managed block themselves, so human text is never dropped. */
-  async setDescription(issueId, description) {
-    await this.updateIssue(issueId, { description });
+  /** Writes the whole description. Callers merge the managed block themselves, so human text is never dropped.
+   *  The server drops the artifact line on a description-only update, so the artifact is sent again with every
+   *  rewrite, rebuilt from the current task. */
+  async setDescription(issueId, description, artifact) {
+    await this.updateIssue(issueId, { description }, artifact);
   }
 };
 
@@ -2132,6 +2269,17 @@ var CRITERIA_HEADING = "## Acceptance criteria";
 var MANAGED_START = "<!-- hoja-managed:start -->";
 var MANAGED_END = "<!-- hoja-managed:end -->";
 var DONE_STATE = "Done";
+function taskArtifact(facts, parentIdentifier) {
+  return buildTaskArtifact({
+    title: facts.subject,
+    ...facts.description ? { description: facts.description } : {},
+    questions: facts.questions,
+    ...parentIdentifier ? { parentIdentifier } : {}
+  });
+}
+function completionArtifact(facts) {
+  return buildCompletionArtifact({ title: facts.subject, questions: facts.questions });
+}
 function lifecycleWriterOf(writer) {
   const candidate = writer;
   const methods = ["resolve", "readIssue", "createIssue", "comment", "setState", "setDescription"];
@@ -2165,7 +2313,7 @@ function acceptedCompletion(facts) {
 }
 function managedSection(facts) {
   if (!facts.questions.length) return "";
-  return [CRITERIA_HEADING, "", ...facts.questions.map((question) => `- [${question.answer ? "x" : " "}] ${oneLine(question.text) || question.id}`)].join("\n");
+  return [CRITERIA_HEADING, "", ...facts.questions.map((question) => `- [${question.answer ? "x" : " "}] ${oneLine2(question.text) || question.id}`)].join("\n");
 }
 var CHECKLIST_ITEM = /^\s*[-*] \[[ xX]\] /;
 function managedRange(text3) {
@@ -2218,7 +2366,7 @@ function hasMarkerLine(text3, label, marker) {
   return String(text3 ?? "").split(/\r?\n/).some((line) => wanted.has(line.trim()));
 }
 var hiddenMarker = (marker) => `<!-- ${marker} -->`;
-var oneLine = (value) => value.replace(/\s*\r?\n\s*/g, " ").trim();
+var oneLine2 = (value) => value.replace(/\s*\r?\n\s*/g, " ").trim();
 var hasLinkMarker = (description, marker) => hasMarkerLine(description, "Link marker", marker);
 var hasAnswerMarker = (comment, marker) => hasMarkerLine(comment, "Answer marker", marker);
 function answerRevision(facts) {
@@ -2236,7 +2384,7 @@ function answerMarker(sessionKey, taskId, revision) {
   return `hoja-answer:${session}:${task}:${revision}`;
 }
 function evidenceText(evidence) {
-  const refs = evidence.split(";").map((ref) => oneLine(ref)).filter(Boolean);
+  const refs = evidence.split(";").map((ref) => oneLine2(ref)).filter(Boolean);
   return refs.map((ref) => ref.includes("`") ? ref : `\`${ref}\``).join(", ");
 }
 function completionComment(facts) {
@@ -2245,7 +2393,7 @@ function completionComment(facts) {
   facts.questions.forEach((question, index) => {
     const bullet = `${index + 1}. `;
     const indent = " ".repeat(bullet.length);
-    lines.push("", `${bullet}**${oneLine(question.text) || question.id}**`, "");
+    lines.push("", `${bullet}**${oneLine2(question.text) || question.id}**`, "");
     const answer = (question.answer ?? "(unanswered)").trim().split(/\r?\n/).map((line) => line.trimEnd());
     for (const line of answer) lines.push(line ? `${indent}${line}` : "");
     if (question.evidence) lines.push("", `${indent}Evidence: ${evidenceText(question.evidence)}`);
@@ -2253,7 +2401,7 @@ function completionComment(facts) {
   return lines.join("\n");
 }
 function commentDigest(body) {
-  const canonical = String(body ?? "").replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
+  const canonical = stripArtifactLine(String(body ?? "")).replace(/\r\n/g, "\n").split("\n").map((line) => line.trimEnd()).join("\n").trim();
   let hash = 2166136261;
   for (const char of canonical) {
     hash ^= char.codePointAt(0) ?? 0;
@@ -2314,7 +2462,10 @@ async function syncTask(args) {
     if (!active()) return { record: record2, stopped: true, writes };
     let child;
     try {
-      child = await writer.createIssue(resolved, facts.subject, subissueDescription(facts), stateFor(facts), { parentId: view.id });
+      child = await writer.createIssue(resolved, facts.subject, subissueDescription(facts), stateFor(facts), {
+        parentId: view.id,
+        brief: { ...facts.description ? { description: facts.description } : {}, questions: facts.questions, parentIdentifier: view.identifier }
+      });
     } catch (failure) {
       if (failure instanceof HojaRequestError && failure.ambiguous) {
         error = "subissue_ambiguous";
@@ -2351,11 +2502,12 @@ async function syncTask(args) {
   if (!owned) return fail3("shared_unowned");
   const section = managedSection(facts);
   let changed = false;
-  const desired = mergeManagedDescription(view.description, section, args.marker);
-  if (desired !== view.description) {
+  const liveText = stripArtifactLine(view.description);
+  const desired = mergeManagedDescription(liveText, section, args.marker);
+  if (desired !== liveText) {
     if (!active()) return { record: record2, stopped: true, writes };
     try {
-      await writer.setDescription(view.id, desired);
+      await writer.setDescription(view.id, desired, taskArtifact(facts, record2.parentIdentifier));
     } catch (failure) {
       return fail3(failure instanceof HojaRequestError && failure.ambiguous ? "description_ambiguous" : "description_failed");
     }
@@ -2367,7 +2519,7 @@ async function syncTask(args) {
     } catch {
       return fail3("description_unverified");
     }
-    if (check.description !== desired || !check.description.includes(section)) return fail3("description_unverified");
+    if (stripArtifactLine(check.description) !== desired || !check.description.includes(section)) return fail3("description_unverified");
     view = check;
     changed = true;
   }
@@ -2433,7 +2585,7 @@ async function syncTask(args) {
     save({ ...lifecycle, comment: "pending", commentMarker, commentDigest: digest });
     if (!active()) return { record: record2, stopped: true, writes };
     try {
-      await writer.comment(view.id, body);
+      await writer.comment(view.id, body, completionArtifact(facts));
     } catch (failure) {
       if (failure instanceof HojaRequestError && failure.ambiguous) {
         error = "comment_ambiguous";
@@ -2906,7 +3058,13 @@ async function publishBatch(params, batch, context2) {
     try {
       created = await writer.createIssue(resolved, title, description, state, {
         ...parentIssueId ? { parentId: parentIssueId } : {},
-        ...candidate.priority !== void 0 ? { priority: candidate.priority } : {}
+        ...candidate.priority !== void 0 ? { priority: candidate.priority } : {},
+        // The brief uses the task's own text and its questions; the description sent is unchanged.
+        brief: {
+          ...candidate.description?.trim() ? { description: candidate.description } : {},
+          questions: candidate.facts.questions,
+          ...parent?.identifier ? { parentIdentifier: parent.identifier } : {}
+        }
       });
     } catch (error) {
       if (error instanceof HojaRequestError && error.ambiguous)
@@ -3195,7 +3353,7 @@ function buildTaskFilter(params = {}) {
   if (params.createdBefore) clauses.push({ createdAt: { lt: instant(params.createdBefore, "createdBefore") } });
   return clauses.length === 0 ? {} : clauses.length === 1 ? clauses[0] : { and: clauses };
 }
-var clip = (value, limit) => {
+var clip2 = (value, limit) => {
   const body = value ?? "";
   return body.length <= limit ? body : `${body.slice(0, limit)}\u2026 [truncated: ${body.length - limit} more characters]`;
 };
@@ -3244,7 +3402,7 @@ function hojaTools(client) {
           })).task ?? null;
           if (!detail) return text2({ error: `issue ${wanted} not found. Check the identifier (TEAM-NUMBER).` }, true);
           const { comments: rawComments, ...issue } = detail;
-          const comments = (rawComments?.nodes ?? []).map((c) => ({ author: c.user?.name ?? "unknown", createdAt: c.createdAt, body: clip(c.body, COMMENT_BODY_LIMIT) }));
+          const comments = (rawComments?.nodes ?? []).map((c) => ({ author: c.user?.name ?? "unknown", createdAt: c.createdAt, body: clip2(c.body, COMMENT_BODY_LIMIT) }));
           return text2({
             ...issue,
             comments,
@@ -3770,7 +3928,7 @@ function clipMiddle(text3, max) {
 \u2026 [${omitted} chars omitted] \u2026
 ${text3.slice(text3.length - tail).replace(/^[\uDC00-\uDFFF]/, "")}`;
 }
-function clip2(text3, max, counted = true) {
+function clip3(text3, max, counted = true) {
   if (text3.length <= max) return text3;
   const head = text3.slice(0, max).replace(/[\uD800-\uDBFF]$/, "");
   return counted ? `${head}\u2026 [+${text3.length - head.length} chars]` : `${head.trimEnd()}\u2026`;
@@ -3795,7 +3953,7 @@ function inputPreview(tool, input2) {
 }
 function toolLabel(tool, input2) {
   const preview = inputPreview(tool, input2).split("\n")[0];
-  return preview && preview !== "{}" ? `${tool} \xB7 ${clip2(preview, 100, false)}` : tool;
+  return preview && preview !== "{}" ? `${tool} \xB7 ${clip3(preview, 100, false)}` : tool;
 }
 
 // src/trace/recorder.ts
@@ -3827,7 +3985,7 @@ var TraceRecorder = class {
         return String(value);
       }
     })();
-    return s ? clip2(this.redactor.scrub(s), max) : void 0;
+    return s ? clip3(this.redactor.scrub(s), max) : void 0;
   }
   /** Whole content (scrubbed), for hooks-only traces: prompts, tool inputs, outputs and errors. */
   content(value) {
@@ -7218,7 +7376,7 @@ var Builder = class {
   }
   preview(value, max) {
     if (!this.full || !value) return void 0;
-    return clip2(this.redactor.scrub(value), max);
+    return clip3(this.redactor.scrub(value), max);
   }
   add(span) {
     this.spans.push(span);
@@ -7296,7 +7454,7 @@ var Builder = class {
             parentId: rootId,
             kind: "turn",
             status: "running",
-            name: this.full ? clip2(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`,
+            name: this.full ? clip3(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`,
             start: ts ?? lastSeen ?? (/* @__PURE__ */ new Date(0)).toISOString(),
             attrs: { index: this.turnCount, ...this.full ? { prompt: this.content(prompt) } : {} }
           });
@@ -7430,7 +7588,7 @@ var Builder = class {
         if (p.type === "message" && p.role === "user") {
           const text3 = (Array.isArray(p.content) ? p.content : []).filter((c) => typeof c?.text === "string").map((c) => c.text).join("\n");
           if (text3 && !ROLLOUT_INJECTED.test(text3) && turn && !turn.attrs?.prompt) {
-            turn.name = this.full ? clip2(firstLine(this.redactor.scrub(text3)), 90, false) : turn.name;
+            turn.name = this.full ? clip3(firstLine(this.redactor.scrub(text3)), 90, false) : turn.name;
             if (this.full) turn.attrs = { ...turn.attrs, prompt: this.content(text3) };
             this.firstPrompt ??= text3;
           }
@@ -7519,7 +7677,7 @@ ${text3}` : text3);
         closeTurn(lastSeen);
         this.turnCount++;
         const prompt = agyUserRequest(e.content);
-        turn = this.add({ id: `turn:${this.turnCount}`, parentId: rootId, kind: "turn", status: "running", start: ts ?? lastSeen ?? (/* @__PURE__ */ new Date(0)).toISOString(), name: this.full ? clip2(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`, attrs: { index: this.turnCount, ...this.full ? { prompt: this.content(prompt) } : {} } });
+        turn = this.add({ id: `turn:${this.turnCount}`, parentId: rootId, kind: "turn", status: "running", start: ts ?? lastSeen ?? (/* @__PURE__ */ new Date(0)).toISOString(), name: this.full ? clip3(firstLine(this.redactor.scrub(prompt)), 90, false) : `Turn ${this.turnCount}`, attrs: { index: this.turnCount, ...this.full ? { prompt: this.content(prompt) } : {} } });
         this.firstPrompt ??= prompt;
         pending = [];
       } else if (e.type === "PLANNER_RESPONSE") {
@@ -7576,7 +7734,7 @@ ${text3}` : text3);
   taskEvents(tool, input2, at, spanId) {
     if (tool !== "TaskManage" || !at || !Array.isArray(input2?.operations)) return;
     for (const op of input2.operations) {
-      if (op?.op === "create") this.events.push({ at, kind: "task", spanId, message: `Task created: ${clip2(String(op.subject ?? ""), 120)}`, attrs: { op: "create", status: op.status } });
+      if (op?.op === "create") this.events.push({ at, kind: "task", spanId, message: `Task created: ${clip3(String(op.subject ?? ""), 120)}`, attrs: { op: "create", status: op.status } });
       else if (op?.op === "update" && (op.status || op.active)) {
         const id = typeof op.taskId === "string" ? `#${op.taskId}` : "task";
         this.events.push({ at, kind: "task", spanId, message: `${id} \u2192 ${op.status ?? "focused"}`, attrs: { op: "update", taskId: op.taskId, status: op.status } });
@@ -7612,7 +7770,7 @@ ${text3}` : text3);
           turn.status = "ok";
         }
         turnIndex++;
-        turn = this.add({ id: `turn:${turnIndex}`, parentId: rootId, kind: "turn", status: "running", start: h.at, name: this.full && h.prompt ? clip2(firstLine(h.prompt), 90, false) : `Turn ${turnIndex}`, attrs: { index: turnIndex, ...this.full && h.prompt ? { prompt: h.prompt } : {} } });
+        turn = this.add({ id: `turn:${turnIndex}`, parentId: rootId, kind: "turn", status: "running", start: h.at, name: this.full && h.prompt ? clip3(firstLine(h.prompt), 90, false) : `Turn ${turnIndex}`, attrs: { index: turnIndex, ...this.full && h.prompt ? { prompt: h.prompt } : {} } });
         this.firstPrompt ??= h.prompt;
       }
       if (hooksOnly && (h.event === "Stop" || h.event === "StopFailure") && !h.agentId && turn && !turn.end) {
@@ -7630,7 +7788,7 @@ ${text3}` : text3);
           id: `tool:${h.toolUseId}`,
           parentId: h.agentId ? `agent:${h.agentId}` : turn?.id ?? rootId,
           kind: "tool",
-          name: this.full && (h.label ?? h.input) ? `${tool} \xB7 ${clip2(firstLine(h.label ?? h.input ?? ""), 100, false)}` : tool,
+          name: this.full && (h.label ?? h.input) ? `${tool} \xB7 ${clip3(firstLine(h.label ?? h.input ?? ""), 100, false)}` : tool,
           start: h.at,
           status: "running",
           agentId: h.agentId,
@@ -7694,7 +7852,7 @@ function buildTrace(input2) {
       id: `agent:${sub.agentId}`,
       parentId: parentTool?.id ?? rootId,
       kind: "subagent",
-      name: [sub.agentType, sub.description ? clip2(b.redactor.scrub(sub.description), 80, false) : void 0].filter(Boolean).join(" \xB7 ") || "subagent",
+      name: [sub.agentType, sub.description ? clip3(b.redactor.scrub(sub.description), 80, false) : void 0].filter(Boolean).join(" \xB7 ") || "subagent",
       start: stamps2[0] ?? "",
       end: stamps2.at(-1),
       durationMs: between(stamps2[0], stamps2.at(-1)),
@@ -7750,7 +7908,7 @@ function buildTrace(input2) {
     b.truncated.push(`${spans.length - maxSpans} spans past the ${maxSpans}-span limit were dropped`);
     spans = spans.slice(0, maxSpans);
   }
-  const title = b.title ?? (b.firstPrompt ? clip2(firstLine(b.redactor.scrub(b.firstPrompt)), 90, false) : void 0);
+  const title = b.title ?? (b.firstPrompt ? clip3(firstLine(b.redactor.scrub(b.firstPrompt)), 90, false) : void 0);
   const trace = {
     schema: TRACE_SCHEMA,
     id: `${input2.sessionId}@${root.end}`,
@@ -7817,7 +7975,7 @@ function fitTrace(trace, limit = 8 * 1024 * 1024) {
 }
 
 // src/trace/collect.ts
-var PLUGIN_VERSION = "0.9.3";
+var PLUGIN_VERSION = "0.9.4";
 var HOJA_TASK_ENTRY2 = "hoja-task-link";
 var TASK_STATE_ENTRY = "pi-swarm-task-state";
 function hojaLinks(entries) {
